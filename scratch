@@ -1,0 +1,523 @@
+messages
+--------
+id                UUID (PK)
+conversation_id   UUID (FK)
+sender_id         UUID (FK -> users.id)
+type              VARCHAR(20)  -- text, image, file, system
+content           TEXT
+metadata          JSONB        -- attachments, reactions, etc
+status            VARCHAR(20)  -- sent, delivered, read
+created_at        TIMESTAMP
+updated_at        TIMESTAMP
+deleted_at        TIMESTAMP NULL
+edited_at         TIMESTAMP NULL
+
+
+
+=====================================
+const { MongoClient } = require('mongodb');
+
+class ChatDatabase {
+    constructor() {
+        this.uri = 'mongodb://127.0.0.1:27017';
+        this.client = null;
+        this.db = null;
+    }
+
+    async connect() {
+        try {
+            this.client = new MongoClient(this.uri);
+            await this.client.connect();
+            this.db = this.client.db('chat_socket');
+            console.log('✅ Connected to MongoDB');
+            
+            // Create indexes for better performance
+            await this.db.collection('messages').createIndex({ timestamp: -1 });
+            await this.db.collection('users').createIndex({ name: 1 }, { unique: true });
+        } catch (error) {
+            console.error('❌ MongoDB connection error:', error);
+            process.exit(1);
+        }
+    }
+
+    async registerUser(name, clientId) {
+        try {
+            const users = this.db.collection('users');
+            
+            // Check if user exists
+            const existingUser = await users.findOne({ name });
+            if (existingUser) {
+                return { success: false, message: 'Username already taken' };
+            }
+
+            // Register new user
+            await users.insertOne({
+                name,
+                clientId,
+                joinedAt: new Date(),
+                lastActive: new Date(),
+                isOnline: true
+            });
+
+            return { success: true, message: 'User registered successfully' };
+        } catch (error) {
+            console.error('Error registering user:', error);
+            return { success: false, message: 'Database error' };
+        }
+    }
+
+    async saveMessage(senderName, message, type = 'chat') {
+        try {
+            const messages = this.db.collection('messages');
+            const messageDoc = {
+                sender: senderName,
+                message: message,
+                type: type, // 'chat', 'join', 'leave'
+                timestamp: new Date(),
+                timestampStr: new Date().toLocaleTimeString()
+            };
+
+            await messages.insertOne(messageDoc);
+            return messageDoc;
+        } catch (error) {
+            console.error('Error saving message:', error);
+            return null;
+        }
+    }
+
+    async getRecentMessages(limit = 50) {
+        try {
+            const messages = this.db.collection('messages');
+            return await messages
+                .find()
+                .sort({ timestamp: -1 })
+                .limit(limit)
+                .toArray();
+        } catch (error) {
+            console.error('Error fetching messages:', error);
+            return [];
+        }
+    }
+
+    async updateUserStatus(clientId, isOnline) {
+        try {
+            await this.db.collection('users').updateOne(
+                { clientId },
+                { 
+                    $set: { 
+                        isOnline,
+                        lastActive: new Date()
+                    } 
+                }
+            );
+        } catch (error) {
+            console.error('Error updating user status:', error);
+        }
+    }
+
+    async getOnlineUsers() {
+        try {
+            return await this.db.collection('users')
+                .find({ isOnline: true })
+                .project({ name: 1, joinedAt: 1 })
+                .toArray();
+        } catch (error) {
+            console.error('Error fetching online users:', error);
+            return [];
+        }
+    }
+
+    async close() {
+        if (this.client) {
+            await this.client.close();
+            console.log('🔌 Disconnected from MongoDB');
+        }
+    }
+}
+
+module.exports = new ChatDatabase();
+
+
+================SERVER.JS====================
+
+const WebSocket = require('ws');
+const readline = require('readline');
+const http = require('http');
+const db = require('./db');
+
+// Create HTTP server
+const server = http.createServer((req, res) => {
+    if (req.url === '/users') {
+        // API endpoint to get online users
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        db.getOnlineUsers().then(users => {
+            res.end(JSON.stringify(users));
+        });
+    } else {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('WebSocket chat server is running');
+    }
+});
+
+// Attach WebSocket to HTTP server
+const wss = new WebSocket.Server({ 
+    server,
+    path: '/chat'
+});
+
+const PORT = 8081;
+
+// Store connected clients with their names
+const clients = new Map(); // clientId -> { ws, name }
+
+// Setup terminal input
+const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout
+});
+
+// Initialize database and start server
+async function startServer() {
+    await db.connect();
+
+    server.listen(PORT, () => {
+        console.log(`\n🚀 HTTP server running on http://localhost:${PORT}`);
+        console.log(`💬 WebSocket server running on ws://localhost:${PORT}/chat`);
+        console.log(`👥 Online users: http://localhost:${PORT}/users\n`);
+    });
+
+    console.log('\n=== SERVER TERMINAL CHAT ===');
+    console.log('Type your messages here to broadcast to all clients:\n');
+}
+
+// Handle WebSocket connections
+wss.on('connection', (ws) => {
+    const clientId = Date.now().toString() + Math.random().toString(36).substr(2, 5);
+    let clientName = null;
+
+    console.log(`\n🆕 New client connecting... (ID: ${clientId})`);
+
+    // Send name request immediately
+    ws.send(JSON.stringify({
+        type: 'system',
+        message: 'Please enter your name:'
+    }));
+
+    // Handle messages from client
+    ws.on('message', async (data) => {
+        try {
+            const message = data.toString();
+            
+            // If client hasn't registered yet, this is their name
+            if (!clientName) {
+                const name = message.trim();
+                
+                // Register user in database
+                const result = await db.registerUser(name, clientId);
+                
+                if (result.success) {
+                    clientName = name;
+                    clients.set(clientId, { ws, name: clientName });
+                    
+                    // Update user status
+                    await db.updateUserStatus(clientId, true);
+                    
+                    // Get recent messages
+                    const recentMessages = await db.getRecentMessages(20);
+                    
+                    // Send welcome message with chat history
+                    ws.send(JSON.stringify({
+                        type: 'system',
+                        message: `✅ Welcome ${clientName}! Here's the recent chat history:`,
+                        history: recentMessages.reverse()
+                    }));
+
+                    // Broadcast join message
+                    const joinMessage = await db.saveMessage('System', `${clientName} joined the chat`, 'join');
+                    broadcastToAll(JSON.stringify({
+                        type: 'join',
+                        sender: 'System',
+                        message: `${clientName} joined the chat`,
+                        timestamp: joinMessage.timestampStr
+                    }), clientId);
+
+                    // Send updated user list
+                    await broadcastUserList();
+                } else {
+                    ws.send(JSON.stringify({
+                        type: 'error',
+                        message: result.message + '. Please choose another name:'
+                    }));
+                }
+                return;
+            }
+
+            // Regular chat message
+            if (message.trim()) {
+                const savedMessage = await db.saveMessage(clientName, message);
+                
+                // Broadcast to all clients
+                broadcastToAll(JSON.stringify({
+                    type: 'chat',
+                    sender: clientName,
+                    message: message,
+                    timestamp: savedMessage.timestampStr
+                }), clientId);
+
+                // Log to server console
+                console.log(`\n[${savedMessage.timestampStr}] ${clientName}: ${message}`);
+            }
+
+        } catch (error) {
+            console.error('Error processing message:', error);
+            ws.send(JSON.stringify({
+                type: 'error',
+                message: 'Server error processing your message'
+            }));
+        }
+    });
+
+    // Handle client disconnect
+    ws.on('close', async () => {
+        if (clientName) {
+            console.log(`\n📤 ${clientName} disconnected`);
+            
+            // Update user status
+            await db.updateUserStatus(clientId, false);
+            
+            // Save leave message
+            const leaveMessage = await db.saveMessage('System', `${clientName} left the chat`, 'leave');
+            
+            // Broadcast leave message
+            broadcastToAll(JSON.stringify({
+                type: 'leave',
+                sender: 'System',
+                message: `${clientName} left the chat`,
+                timestamp: leaveMessage.timestampStr
+            }));
+
+            // Remove from clients map
+            clients.delete(clientId);
+            
+            // Update user list
+            await broadcastUserList();
+        }
+    });
+
+    ws.on('error', (error) => {
+        console.error(`WebSocket error for client ${clientId}:`, error);
+    });
+});
+
+// Broadcast message to all clients except sender
+function broadcastToAll(message, excludeClientId = null) {
+    clients.forEach((client, id) => {
+        if (id !== excludeClientId && client.ws.readyState === WebSocket.OPEN) {
+            client.ws.send(message);
+        }
+    });
+}
+
+// Broadcast online users list to all clients
+async function broadcastUserList() {
+    const onlineUsers = await db.getOnlineUsers();
+    const userListMessage = JSON.stringify({
+        type: 'userlist',
+        users: onlineUsers.map(u => u.name)
+    });
+    
+    clients.forEach((client) => {
+        if (client.ws.readyState === WebSocket.OPEN) {
+            client.ws.send(userListMessage);
+        }
+    });
+}
+
+// Handle server terminal input
+rl.on('line', async (input) => {
+    if (input.toLowerCase() === 'exit' || input.toLowerCase() === '/quit') {
+        console.log('Shutting down server...');
+        await db.close();
+        process.exit(0);
+    }
+    
+    if (input.trim()) {
+        const timestamp = new Date().toLocaleTimeString();
+        
+        // Save server message
+        const savedMessage = await db.saveMessage('Server', input);
+        
+        // Broadcast to all clients
+        broadcastToAll(JSON.stringify({
+            type: 'chat',
+            sender: 'Server',
+            message: input,
+            timestamp: savedMessage.timestampStr
+        }));
+        
+        console.log(`[${timestamp}] Server: ${input}`);
+    }
+});
+
+// Start the server
+startServer().catch(console.error);
+
+
+
+===================CLIENT=========================
+
+
+const WebSocket = require('ws');
+const readline = require('readline');
+
+const WS_URL = 'ws://localhost:8081/chat';
+
+console.log(`🔌 Connecting to ${WS_URL}...`);
+
+const ws = new WebSocket(WS_URL, {
+    headers: {
+        'User-Agent': 'TerminalChat/1.0',
+    },
+    handshakeTimeout: 10000
+});
+
+let username = null;
+let isNamePrompt = true;
+
+// Setup terminal interface with colors
+const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout,
+    prompt: ''
+});
+
+// Color codes for terminal
+const colors = {
+    reset: '\x1b[0m',
+    bright: '\x1b[1m',
+    dim: '\x1b[2m',
+    green: '\x1b[32m',
+    yellow: '\x1b[33m',
+    blue: '\x1b[34m',
+    magenta: '\x1b[35m',
+    cyan: '\x1b[36m',
+    red: '\x1b[31m'
+};
+
+ws.on('open', () => {
+    console.log(`${colors.green}✓ Connected to chat server!${colors.reset}\n`);
+});
+
+ws.on('message', (data) => {
+    try {
+        const message = JSON.parse(data);
+        
+        // Clear current line
+        process.stdout.clearLine();
+        process.stdout.cursorTo(0);
+
+        switch (message.type) {
+            case 'system':
+                if (message.history) {
+                    // Show chat history
+                    console.log(`\n${colors.cyan}═══════════════════════════════════════${colors.reset}`);
+                    console.log(`${colors.bright}📜 Chat History (last ${message.history.length} messages):${colors.reset}`);
+                    console.log(`${colors.cyan}═══════════════════════════════════════${colors.reset}`);
+                    
+                    message.history.forEach(msg => {
+                        const time = colors.dim + msg.timestampStr + colors.reset;
+                        if (msg.sender === 'System') {
+                            console.log(`${time} ${colors.yellow}${msg.message}${colors.reset}`);
+                        } else {
+                            console.log(`${time} ${colors.green}${msg.sender}:${colors.reset} ${msg.message}`);
+                        }
+                    });
+                    console.log(`${colors.cyan}═══════════════════════════════════════${colors.reset}\n`);
+                } else {
+                    console.log(`${colors.yellow}${message.message}${colors.reset}`);
+                }
+                break;
+
+            case 'error':
+                console.log(`${colors.red}❌ ${message.message}${colors.reset}`);
+                break;
+
+            case 'join':
+                console.log(`${colors.green}🟢 ${message.message}${colors.reset}`);
+                break;
+
+            case 'leave':
+                console.log(`${colors.red}🔴 ${message.message}${colors.reset}`);
+                break;
+
+            case 'chat':
+                console.log(`${colors.dim}[${message.timestamp}]${colors.reset} ${colors.green}${message.sender}:${colors.reset} ${message.message}`);
+                break;
+
+            case 'userlist':
+                console.log(`\n${colors.cyan}👥 Online users: ${message.users.join(', ')}${colors.reset}\n`);
+                break;
+        }
+
+        // Show prompt if not in name registration
+        if (username) {
+            rl.prompt();
+        }
+    } catch (e) {
+        // Handle plain text messages (backward compatibility)
+        if (!username) {
+            console.log(data.toString());
+        } else {
+            process.stdout.clearLine();
+            process.stdout.cursorTo(0);
+            console.log(`\r${data}`);
+            rl.prompt();
+        }
+    }
+});
+
+// Handle user input
+rl.on('line', async (input) => {
+    const trimmedInput = input.trim();
+    
+    if (!username) {
+        // Sending username
+        if (trimmedInput) {
+            ws.send(trimmedInput);
+        }
+        return;
+    }
+
+    if (trimmedInput.toLowerCase() === '/exit' || trimmedInput.toLowerCase() === '/quit') {
+        console.log(`${colors.yellow}Disconnecting...${colors.reset}`);
+        ws.close();
+        process.exit(0);
+    } else if (trimmedInput.toLowerCase() === '/help') {
+        console.log(`\n${colors.cyan}Available commands:${colors.reset}`);
+        console.log('  /help  - Show this help message');
+        console.log('  /exit  - Exit the chat');
+        console.log('  /quit  - Exit the chat');
+        console.log('  Just type your message to chat\n');
+        rl.prompt();
+    } else if (trimmedInput) {
+        ws.send(trimmedInput);
+    } else {
+        rl.prompt();
+    }
+});
+
+ws.on('error', (error) => {
+    console.error(`${colors.red}WebSocket error:${colors.reset}`, error.message);
+});
+
+ws.on('close', (code, reason) => {
+    console.log(`\n${colors.yellow}Disconnected from server${colors.reset}`);
+    process.exit(0);
+});
+
+// Handle Ctrl+C gracefully
+process.on('SIGINT', () => {
+    console.log(`\n${colors.yellow}Disconnecting...${colors.reset}`);
+    ws.close();
+    process.exit(0);
+});
