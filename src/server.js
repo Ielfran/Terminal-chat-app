@@ -1,4 +1,35 @@
-const WebSocket = require('ws');
+import app from './app.js';
+import db from './config/db.js';
+
+const PORT = process.env.PORT || 3000;
+
+async function startServer()
+{
+    await db.connect();
+
+    app.listen(PORT, () => {
+        console.log(`Server running on port ${PORT}`);
+        console.log(`Environment: ${process.env.NODE_ENV || 'development'}`);
+    });
+}
+
+startServer().catch(console.error);
+
+process.on('SIGINT', async () => {
+    console.log('\nShutting down gracefully...');
+
+    if (db.client) {
+        await db.client.close();
+        console.log('MongoDB connection closed');
+    }
+    process.exit(0);
+});
+
+
+
+
+
+/*const WebSocket = require('ws');
 const readline = require('readline');
 const http = require('http');
 const db = require('./db');
@@ -221,7 +252,7 @@ startServer().catch(console.error);
 
 
 
-/* const WebSocket = require('ws');
+const WebSocket = require('ws');
 const readline = require('readline');
 const http = require('http');
 

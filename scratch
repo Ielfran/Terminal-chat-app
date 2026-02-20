@@ -1,523 +1,924 @@
-messages
---------
-id                UUID (PK)
-conversation_id   UUID (FK)
-sender_id         UUID (FK -> users.id)
-type              VARCHAR(20)  -- text, image, file, system
-content           TEXT
-metadata          JSONB        -- attachments, reactions, etc
-status            VARCHAR(20)  -- sent, delivered, read
-created_at        TIMESTAMP
-updated_at        TIMESTAMP
-deleted_at        TIMESTAMP NULL
-edited_at         TIMESTAMP NULL
 
 
+## 1️⃣ `src/config/db.js`
 
-=====================================
-const { MongoClient } = require('mongodb');
+```javascript
+import { MongoClient } from 'mongodb';
 
-class ChatDatabase {
+class Database {
     constructor() {
-        this.uri = 'mongodb://127.0.0.1:27017';
         this.client = null;
         this.db = null;
     }
 
     async connect() {
         try {
-            this.client = new MongoClient(this.uri);
-            await this.client.connect();
-            this.db = this.client.db('chat_socket');
+            this.client = await MongoClient.connect('mongodb://localhost:27017');
+            this.db = this.client.db('terminalChat');
             console.log('✅ Connected to MongoDB');
             
-            // Create indexes for better performance
-            await this.db.collection('messages').createIndex({ timestamp: -1 });
-            await this.db.collection('users').createIndex({ name: 1 }, { unique: true });
-        } catch (error) {
-            console.error('❌ MongoDB connection error:', error);
+            await this.db.collection('users').createIndex({ username: 1 }, { unique: true });
+            
+            return this.db;
+        } catch (err) {
+            console.error('❌ DB Connection Error:', err);
             process.exit(1);
         }
     }
 
-    async registerUser(name, clientId) {
-        try {
-            const users = this.db.collection('users');
-            
-            // Check if user exists
-            const existingUser = await users.findOne({ name });
-            if (existingUser) {
-                return { success: false, message: 'Username already taken' };
-            }
+    getDb() {
+        if (!this.db) throw new Error('Database not initialized');
+        return this.db;
+    }
+}
 
-            // Register new user
-            await users.insertOne({
-                name,
-                clientId,
-                joinedAt: new Date(),
-                lastActive: new Date(),
-                isOnline: true
-            });
+export default new Database();
+```
 
-            return { success: true, message: 'User registered successfully' };
-        } catch (error) {
-            console.error('Error registering user:', error);
-            return { success: false, message: 'Database error' };
+---
+
+## 2️⃣ `src/modules/user/user.model.js`
+
+```javascript
+const UserSchema = {
+    username: { type: 'string', required: true, unique: true },
+    password: { type: 'string', required: true },
+    createdAt: { type: 'date', default: new Date() }
+};
+
+class User {
+    static validate(userData) {
+        if (!userData.username || typeof userData.username !== 'string') {
+            throw new Error('Username is required and must be a string');
         }
+        if (!userData.password || typeof userData.password !== 'string') {
+            throw new Error('Password is required and must be a string');
+        }
+        if (userData.password.length < 6) {
+            throw new Error('Password must be at least 6 characters');
+        }
+        return true;
+    }
+}
+
+export default User;
+```
+
+---
+
+## 3️⃣ `src/modules/user/user.repository.js`
+
+```javascript
+import db from '../../config/db.js';
+import bcrypt from 'bcryptjs';
+import User from './user.model.js';
+import { ObjectId } from 'mongodb';
+
+class UserRepository {
+    constructor() {
+        this.collection = () => db.getDb().collection('users');
     }
 
-    async saveMessage(senderName, message, type = 'chat') {
+    async createUser(userData) {
+        User.validate(userData);
+        
+        const hashedPassword = await bcrypt.hash(userData.password, 10);
+        
+        const user = {
+            username: userData.username,
+            password: hashedPassword,
+            createdAt: new Date()
+        };
+
         try {
-            const messages = this.db.collection('messages');
-            const messageDoc = {
-                sender: senderName,
-                message: message,
-                type: type, // 'chat', 'join', 'leave'
-                timestamp: new Date(),
-                timestampStr: new Date().toLocaleTimeString()
+            const result = await this.collection().insertOne(user);
+            return { 
+                _id: result.insertedId, 
+                username: user.username,
+                createdAt: user.createdAt 
             };
-
-            await messages.insertOne(messageDoc);
-            return messageDoc;
-        } catch (error) {
-            console.error('Error saving message:', error);
-            return null;
+        } catch (err) {
+            if (err.code === 11000) {
+                throw new Error('Username already exists');
+            }
+            throw err;
         }
     }
 
-    async getRecentMessages(limit = 50) {
+    async findByUsername(username) {
+        return await this.collection().findOne({ username });
+    }
+
+    async findById(id) {
+        return await this.collection().findOne({ _id: new ObjectId(id) });
+    }
+}
+
+export default new UserRepository();
+```
+
+---
+
+## 4️⃣ `src/modules/auth/auth.service.js`
+
+```javascript
+import userRepository from '../user/user.repository.js';
+import jwt from 'jsonwebtoken';
+import bcrypt from 'bcryptjs';
+
+const JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key-change-in-production';
+const JWT_EXPIRES = '24h';
+
+class AuthService {
+    async register(username, password) {
+        const existing = await userRepository.findByUsername(username);
+        if (existing) {
+            throw new Error('User already exists');
+        }
+
+        const user = await userRepository.createUser({ username, password });
+        
+        return {
+            id: user._id,
+            username: user.username,
+            createdAt: user.createdAt
+        };
+    }
+
+    async login(username, password) {
+        const user = await userRepository.findByUsername(username);
+        if (!user) {
+            throw new Error('Invalid credentials');
+        }
+
+        const isValid = await bcrypt.compare(password, user.password);
+        if (!isValid) {
+            throw new Error('Invalid credentials');
+        }
+
+        const token = jwt.sign(
+            { 
+                id: user._id, 
+                username: user.username 
+            }, 
+            JWT_SECRET, 
+            { expiresIn: JWT_EXPIRES }
+        );
+
+        return {
+            token,
+            user: {
+                id: user._id,
+                username: user.username
+            }
+        };
+    }
+
+    async verifyToken(token) {
         try {
-            const messages = this.db.collection('messages');
-            return await messages
-                .find()
-                .sort({ timestamp: -1 })
-                .limit(limit)
-                .toArray();
-        } catch (error) {
-            console.error('Error fetching messages:', error);
-            return [];
-        }
-    }
-
-    async updateUserStatus(clientId, isOnline) {
-        try {
-            await this.db.collection('users').updateOne(
-                { clientId },
-                { 
-                    $set: { 
-                        isOnline,
-                        lastActive: new Date()
-                    } 
-                }
-            );
-        } catch (error) {
-            console.error('Error updating user status:', error);
-        }
-    }
-
-    async getOnlineUsers() {
-        try {
-            return await this.db.collection('users')
-                .find({ isOnline: true })
-                .project({ name: 1, joinedAt: 1 })
-                .toArray();
-        } catch (error) {
-            console.error('Error fetching online users:', error);
-            return [];
-        }
-    }
-
-    async close() {
-        if (this.client) {
-            await this.client.close();
-            console.log('🔌 Disconnected from MongoDB');
+            const decoded = jwt.verify(token, JWT_SECRET);
+            
+            const user = await userRepository.findById(decoded.id);
+            if (!user) {
+                throw new Error('User no longer exists');
+            }
+            
+            return decoded;
+        } catch (err) {
+            throw new Error('Invalid or expired token');
         }
     }
 }
 
-module.exports = new ChatDatabase();
+export default new AuthService();
+```
 
+---
 
-================SERVER.JS====================
+## 5️⃣ `src/modules/auth/auth.controller.js`
 
-const WebSocket = require('ws');
-const readline = require('readline');
-const http = require('http');
-const db = require('./db');
+```javascript
+import authService from './auth.service.js';
 
-// Create HTTP server
-const server = http.createServer((req, res) => {
-    if (req.url === '/users') {
-        // API endpoint to get online users
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        db.getOnlineUsers().then(users => {
-            res.end(JSON.stringify(users));
+export const register = async (req, res) => {
+    try {
+        const { username, password } = req.body;
+        
+        if (!username || !password) {
+            return res.status(400).json({ 
+                error: 'Username and password are required' 
+            });
+        }
+
+        const user = await authService.register(username, password);
+        
+        res.status(201).json({ 
+            message: 'User created successfully', 
+            user 
         });
-    } else {
-        res.writeHead(200, { 'Content-Type': 'text/plain' });
-        res.end('WebSocket chat server is running');
+    } catch (err) {
+        res.status(400).json({ error: err.message });
     }
+};
+
+export const login = async (req, res) => {
+    try {
+        const { username, password } = req.body;
+        
+        if (!username || !password) {
+            return res.status(400).json({ 
+                error: 'Username and password are required' 
+            });
+        }
+
+        const result = await authService.login(username, password);
+        
+        res.json({ 
+            message: 'Login successful', 
+            ...result 
+        });
+    } catch (err) {
+        res.status(401).json({ error: err.message });
+    }
+};
+
+export const verify = async (req, res) => {
+    try {
+        const token = req.headers.authorization?.split(' ')[1];
+        
+        if (!token) {
+            return res.status(401).json({ error: 'No token provided' });
+        }
+
+        const decoded = await authService.verifyToken(token);
+        
+        res.json({ 
+            valid: true, 
+            user: decoded 
+        });
+    } catch (err) {
+        res.status(401).json({ error: err.message });
+    }
+};
+```
+
+---
+
+## 6️⃣ `src/app.js`
+
+```javascript
+import express from 'express';
+import * as authController from './modules/auth/auth.controller.js';
+
+const app = express();
+
+app.use(express.json());
+
+app.use((req, res, next) => {
+    console.log(`${new Date().toISOString()} - ${req.method} ${req.path}`);
+    next();
 });
 
-// Attach WebSocket to HTTP server
-const wss = new WebSocket.Server({ 
-    server,
-    path: '/chat'
+app.post('/register', authController.register);
+app.post('/login', authController.login);
+app.post('/verify', authController.verify);
+
+app.get('/health', (req, res) => {
+    res.json({ status: 'ok', timestamp: new Date() });
 });
 
-const PORT = 8081;
+app.use((req, res) => {
+    res.status(404).json({ error: 'Route not found' });
+});
 
-// Store connected clients with their names
-const clients = new Map(); // clientId -> { ws, name }
+app.use((err, req, res, next) => {
+    console.error('Server error:', err);
+    res.status(500).json({ error: 'Internal server error' });
+});
 
-// Setup terminal input
+export default app;
+```
+
+---
+
+## 7️⃣ `src/server.js`
+
+```javascript
+import app from './app.js';
+import db from './config/db.js';
+
+const PORT = process.env.PORT || 3000;
+
+async function startServer() {
+    await db.connect();
+    
+    app.listen(PORT, () => {
+        console.log(`🚀 Server running on port ${PORT}`);
+        console.log(`📝 Environment: ${process.env.NODE_ENV || 'development'}`);
+    });
+}
+
+startServer().catch(console.error);
+
+process.on('SIGINT', async () => {
+    console.log('\n🛑 Shutting down gracefully...');
+    if (db.client) {
+        await db.client.close();
+        console.log('📦 MongoDB connection closed');
+    }
+    process.exit(0);
+});
+```
+
+---
+
+## 8️⃣ `client/index.js`
+
+```javascript
+import axios from 'axios';
+import readline from 'readline';
+
+const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout
+});
+```
+
+===============================================================================
+===============================================================================
+===============================================================================
+===============================================================================
+===============================================================================
+===============================================================================
+===============================================================================
+===============================================================================
+===============================================================================
+===============================================================================
+===============================================================================
+===============================================================================
+===============================================================================
+===============================================================================
+===============================================================================
+===============================================================================
+===============================================================================
+===============================================================================
+===============================================================================
+===============================================================================
+===============================================================================
+===============================================================================
+===============================================================================
+===============================================================================
+
+
+
+
+Excellent approach! Since you want to stick strictly to the professional folder structure and avoid Mongoose, here's how the same auth module would look using only the native MongoDB driver:
+
+## 🔧 **Updated Auth Module with Native MongoDB**
+
+### 1. Database Connection & Configuration
+
+**`src/config/db.js`**
+```javascript
+const { MongoClient } = require('mongodb');
+
+class Database {
+    constructor() {
+        this.client = null;
+        this.db = null;
+    }
+
+    async connect() {
+        try {
+            this.client = await MongoClient.connect('mongodb://localhost:27017');
+            this.db = this.client.db('terminalChat');
+            console.log('✅ Connected to MongoDB');
+            
+            // Create indexes for performance
+            await this.db.collection('users').createIndex({ username: 1 }, { unique: true });
+            
+            return this.db;
+        } catch (err) {
+            console.error('❌ DB Connection Error:', err);
+            process.exit(1);
+        }
+    }
+
+    getDb() {
+        if (!this.db) throw new Error('Database not initialized');
+        return this.db;
+    }
+}
+
+module.exports = new Database();
+```
+
+---
+
+### 2. User Model (Schema definition - just for structure reference)
+
+**`src/modules/user/user.model.js`**
+```javascript
+// This file serves as documentation/schema reference since we're using native MongoDB
+// No actual model class needed, just structure definition
+
+const UserSchema = {
+    username: { type: 'string', required: true, unique: true },
+    password: { type: 'string', required: true },
+    createdAt: { type: 'date', default: new Date() }
+};
+
+// We'll use this for validation
+class User {
+    static validate(userData) {
+        if (!userData.username || typeof userData.username !== 'string') {
+            throw new Error('Username is required and must be a string');
+        }
+        if (!userData.password || typeof userData.password !== 'string') {
+            throw new Error('Password is required and must be a string');
+        }
+        if (userData.password.length < 6) {
+            throw new Error('Password must be at least 6 characters');
+        }
+        return true;
+    }
+}
+
+module.exports = User;
+```
+
+---
+
+### 3. User Repository (Direct MongoDB operations)
+
+**`src/modules/user/user.repository.js`**
+```javascript
+const db = require('../../config/db');
+const bcrypt = require('bcryptjs');
+const User = require('./user.model');
+
+class UserRepository {
+    constructor() {
+        this.collection = () => db.getDb().collection('users');
+    }
+
+    async createUser(userData) {
+        // Validate using our model
+        User.validate(userData);
+        
+        // Hash password
+        const hashedPassword = await bcrypt.hash(userData.password, 10);
+        
+        const user = {
+            username: userData.username,
+            password: hashedPassword,
+            createdAt: new Date()
+        };
+
+        try {
+            const result = await this.collection().insertOne(user);
+            return { 
+                _id: result.insertedId, 
+                username: user.username,
+                createdAt: user.createdAt 
+            };
+        } catch (err) {
+            if (err.code === 11000) { // Duplicate key error
+                throw new Error('Username already exists');
+            }
+            throw err;
+        }
+    }
+
+    async findByUsername(username) {
+        return await this.collection().findOne({ username });
+    }
+
+    async findById(id) {
+        const { ObjectId } = require('mongodb');
+        return await this.collection().findOne({ _id: new ObjectId(id) });
+    }
+}
+
+module.exports = new UserRepository();
+```
+
+---
+
+### 4. Auth Service (Business logic)
+
+**`src/modules/auth/auth.service.js`**
+```javascript
+const userRepository = require('../user/user.repository');
+const jwt = require('jsonwebtoken');
+const bcrypt = require('bcryptjs');
+
+const JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key-change-in-production';
+const JWT_EXPIRES = '24h';
+
+class AuthService {
+    async register(username, password) {
+        // Check if user exists
+        const existing = await userRepository.findByUsername(username);
+        if (existing) {
+            throw new Error('User already exists');
+        }
+
+        // Create user (password will be hashed in repository)
+        const user = await userRepository.createUser({ username, password });
+        
+        return {
+            id: user._id,
+            username: user.username,
+            createdAt: user.createdAt
+        };
+    }
+
+    async login(username, password) {
+        // Find user
+        const user = await userRepository.findByUsername(username);
+        if (!user) {
+            throw new Error('Invalid credentials');
+        }
+
+        // Verify password
+        const isValid = await bcrypt.compare(password, user.password);
+        if (!isValid) {
+            throw new Error('Invalid credentials');
+        }
+
+        // Generate JWT
+        const token = jwt.sign(
+            { 
+                id: user._id, 
+                username: user.username 
+            }, 
+            JWT_SECRET, 
+            { expiresIn: JWT_EXPIRES }
+        );
+
+        return {
+            token,
+            user: {
+                id: user._id,
+                username: user.username
+            }
+        };
+    }
+
+    async verifyToken(token) {
+        try {
+            const decoded = jwt.verify(token, JWT_SECRET);
+            
+            // Verify user still exists
+            const user = await userRepository.findById(decoded.id);
+            if (!user) {
+                throw new Error('User no longer exists');
+            }
+            
+            return decoded;
+        } catch (err) {
+            throw new Error('Invalid or expired token');
+        }
+    }
+}
+
+module.exports = new AuthService();
+```
+
+---
+
+### 5. Auth Controller
+
+**`src/modules/auth/auth.controller.js`**
+```javascript
+const authService = require('./auth.service');
+
+exports.register = async (req, res) => {
+    try {
+        const { username, password } = req.body;
+        
+        if (!username || !password) {
+            return res.status(400).json({ 
+                error: 'Username and password are required' 
+            });
+        }
+
+        const user = await authService.register(username, password);
+        
+        res.status(201).json({ 
+            message: 'User created successfully', 
+            user 
+        });
+    } catch (err) {
+        res.status(400).json({ error: err.message });
+    }
+};
+
+exports.login = async (req, res) => {
+    try {
+        const { username, password } = req.body;
+        
+        if (!username || !password) {
+            return res.status(400).json({ 
+                error: 'Username and password are required' 
+            });
+        }
+
+        const result = await authService.login(username, password);
+        
+        res.json({ 
+            message: 'Login successful', 
+            ...result 
+        });
+    } catch (err) {
+        res.status(401).json({ error: err.message });
+    }
+};
+
+// Optional: Token verification endpoint
+exports.verify = async (req, res) => {
+    try {
+        const token = req.headers.authorization?.split(' ')[1];
+        
+        if (!token) {
+            return res.status(401).json({ error: 'No token provided' });
+        }
+
+        const decoded = await authService.verifyToken(token);
+        
+        res.json({ 
+            valid: true, 
+            user: decoded 
+        });
+    } catch (err) {
+        res.status(401).json({ error: err.message });
+    }
+};
+```
+
+---
+
+### 6. Updated Server Entry Points
+
+**`src/app.js`**
+```javascript
+const express = require('express');
+const authController = require('./modules/auth/auth.controller');
+
+const app = express();
+
+// Middleware
+app.use(express.json());
+
+// Request logging middleware
+app.use((req, res, next) => {
+    console.log(`${new Date().toISOString()} - ${req.method} ${req.path}`);
+    next();
+});
+
+// Auth Routes
+app.post('/register', authController.register);
+app.post('/login', authController.login);
+app.post('/verify', authController.verify);
+
+// Health check
+app.get('/health', (req, res) => {
+    res.json({ status: 'ok', timestamp: new Date() });
+});
+
+// 404 handler
+app.use((req, res) => {
+    res.status(404).json({ error: 'Route not found' });
+});
+
+// Error handler
+app.use((err, req, res, next) => {
+    console.error('Server error:', err);
+    res.status(500).json({ error: 'Internal server error' });
+});
+
+module.exports = app;
+```
+
+**`src/server.js`**
+```javascript
+const app = require('./app');
+const db = require('./config/db');
+
+const PORT = process.env.PORT || 3000;
+
+async function startServer() {
+    // Connect to MongoDB first
+    await db.connect();
+    
+    // Then start the server
+    app.listen(PORT, () => {
+        console.log(`🚀 Server running on port ${PORT}`);
+        console.log(`📝 Environment: ${process.env.NODE_ENV || 'development'}`);
+    });
+}
+
+startServer().catch(console.error);
+
+// Graceful shutdown
+process.on('SIGINT', async () => {
+    console.log('\n🛑 Shutting down gracefully...');
+    if (db.client) {
+        await db.client.close();
+        console.log('📦 MongoDB connection closed');
+    }
+    process.exit(0);
+});
+```
+
+---
+
+### 7. Updated Terminal Client
+
+**`client/index.js`**
+```javascript
+const axios = require('axios');
+const readline = require('readline');
+
 const rl = readline.createInterface({
     input: process.stdin,
     output: process.stdout
 });
 
-// Initialize database and start server
-async function startServer() {
-    await db.connect();
+const BASE_URL = 'http://localhost:3000';
+let token = null;
+let currentUser = null;
 
-    server.listen(PORT, () => {
-        console.log(`\n🚀 HTTP server running on http://localhost:${PORT}`);
-        console.log(`💬 WebSocket server running on ws://localhost:${PORT}/chat`);
-        console.log(`👥 Online users: http://localhost:${PORT}/users\n`);
-    });
-
-    console.log('\n=== SERVER TERMINAL CHAT ===');
-    console.log('Type your messages here to broadcast to all clients:\n');
-}
-
-// Handle WebSocket connections
-wss.on('connection', (ws) => {
-    const clientId = Date.now().toString() + Math.random().toString(36).substr(2, 5);
-    let clientName = null;
-
-    console.log(`\n🆕 New client connecting... (ID: ${clientId})`);
-
-    // Send name request immediately
-    ws.send(JSON.stringify({
-        type: 'system',
-        message: 'Please enter your name:'
-    }));
-
-    // Handle messages from client
-    ws.on('message', async (data) => {
-        try {
-            const message = data.toString();
-            
-            // If client hasn't registered yet, this is their name
-            if (!clientName) {
-                const name = message.trim();
-                
-                // Register user in database
-                const result = await db.registerUser(name, clientId);
-                
-                if (result.success) {
-                    clientName = name;
-                    clients.set(clientId, { ws, name: clientName });
-                    
-                    // Update user status
-                    await db.updateUserStatus(clientId, true);
-                    
-                    // Get recent messages
-                    const recentMessages = await db.getRecentMessages(20);
-                    
-                    // Send welcome message with chat history
-                    ws.send(JSON.stringify({
-                        type: 'system',
-                        message: `✅ Welcome ${clientName}! Here's the recent chat history:`,
-                        history: recentMessages.reverse()
-                    }));
-
-                    // Broadcast join message
-                    const joinMessage = await db.saveMessage('System', `${clientName} joined the chat`, 'join');
-                    broadcastToAll(JSON.stringify({
-                        type: 'join',
-                        sender: 'System',
-                        message: `${clientName} joined the chat`,
-                        timestamp: joinMessage.timestampStr
-                    }), clientId);
-
-                    // Send updated user list
-                    await broadcastUserList();
-                } else {
-                    ws.send(JSON.stringify({
-                        type: 'error',
-                        message: result.message + '. Please choose another name:'
-                    }));
-                }
-                return;
-            }
-
-            // Regular chat message
-            if (message.trim()) {
-                const savedMessage = await db.saveMessage(clientName, message);
-                
-                // Broadcast to all clients
-                broadcastToAll(JSON.stringify({
-                    type: 'chat',
-                    sender: clientName,
-                    message: message,
-                    timestamp: savedMessage.timestampStr
-                }), clientId);
-
-                // Log to server console
-                console.log(`\n[${savedMessage.timestampStr}] ${clientName}: ${message}`);
-            }
-
-        } catch (error) {
-            console.error('Error processing message:', error);
-            ws.send(JSON.stringify({
-                type: 'error',
-                message: 'Server error processing your message'
-            }));
-        }
-    });
-
-    // Handle client disconnect
-    ws.on('close', async () => {
-        if (clientName) {
-            console.log(`\n📤 ${clientName} disconnected`);
-            
-            // Update user status
-            await db.updateUserStatus(clientId, false);
-            
-            // Save leave message
-            const leaveMessage = await db.saveMessage('System', `${clientName} left the chat`, 'leave');
-            
-            // Broadcast leave message
-            broadcastToAll(JSON.stringify({
-                type: 'leave',
-                sender: 'System',
-                message: `${clientName} left the chat`,
-                timestamp: leaveMessage.timestampStr
-            }));
-
-            // Remove from clients map
-            clients.delete(clientId);
-            
-            // Update user list
-            await broadcastUserList();
-        }
-    });
-
-    ws.on('error', (error) => {
-        console.error(`WebSocket error for client ${clientId}:`, error);
-    });
-});
-
-// Broadcast message to all clients except sender
-function broadcastToAll(message, excludeClientId = null) {
-    clients.forEach((client, id) => {
-        if (id !== excludeClientId && client.ws.readyState === WebSocket.OPEN) {
-            client.ws.send(message);
-        }
-    });
-}
-
-// Broadcast online users list to all clients
-async function broadcastUserList() {
-    const onlineUsers = await db.getOnlineUsers();
-    const userListMessage = JSON.stringify({
-        type: 'userlist',
-        users: onlineUsers.map(u => u.name)
-    });
-    
-    clients.forEach((client) => {
-        if (client.ws.readyState === WebSocket.OPEN) {
-            client.ws.send(userListMessage);
-        }
-    });
-}
-
-// Handle server terminal input
-rl.on('line', async (input) => {
-    if (input.toLowerCase() === 'exit' || input.toLowerCase() === '/quit') {
-        console.log('Shutting down server...');
-        await db.close();
-        process.exit(0);
-    }
-    
-    if (input.trim()) {
-        const timestamp = new Date().toLocaleTimeString();
-        
-        // Save server message
-        const savedMessage = await db.saveMessage('Server', input);
-        
-        // Broadcast to all clients
-        broadcastToAll(JSON.stringify({
-            type: 'chat',
-            sender: 'Server',
-            message: input,
-            timestamp: savedMessage.timestampStr
-        }));
-        
-        console.log(`[${timestamp}] Server: ${input}`);
-    }
-});
-
-// Start the server
-startServer().catch(console.error);
-
-
-
-===================CLIENT=========================
-
-
-const WebSocket = require('ws');
-const readline = require('readline');
-
-const WS_URL = 'ws://localhost:8081/chat';
-
-console.log(`🔌 Connecting to ${WS_URL}...`);
-
-const ws = new WebSocket(WS_URL, {
-    headers: {
-        'User-Agent': 'TerminalChat/1.0',
-    },
-    handshakeTimeout: 10000
-});
-
-let username = null;
-let isNamePrompt = true;
-
-// Setup terminal interface with colors
-const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stdout,
-    prompt: ''
-});
-
-// Color codes for terminal
-const colors = {
-    reset: '\x1b[0m',
-    bright: '\x1b[1m',
-    dim: '\x1b[2m',
-    green: '\x1b[32m',
-    yellow: '\x1b[33m',
-    blue: '\x1b[34m',
-    magenta: '\x1b[35m',
-    cyan: '\x1b[36m',
-    red: '\x1b[31m'
+const menu = () => {
+    console.log('\n=== Terminal Chat Client ===');
+    console.log('1. Login');
+    console.log('2. Register');
+    console.log('3. Exit');
+    rl.question('\nChoose an option: ', handleChoice);
 };
 
-ws.on('open', () => {
-    console.log(`${colors.green}✓ Connected to chat server!${colors.reset}\n`);
-});
-
-ws.on('message', (data) => {
-    try {
-        const message = JSON.parse(data);
-        
-        // Clear current line
-        process.stdout.clearLine();
-        process.stdout.cursorTo(0);
-
-        switch (message.type) {
-            case 'system':
-                if (message.history) {
-                    // Show chat history
-                    console.log(`\n${colors.cyan}═══════════════════════════════════════${colors.reset}`);
-                    console.log(`${colors.bright}📜 Chat History (last ${message.history.length} messages):${colors.reset}`);
-                    console.log(`${colors.cyan}═══════════════════════════════════════${colors.reset}`);
-                    
-                    message.history.forEach(msg => {
-                        const time = colors.dim + msg.timestampStr + colors.reset;
-                        if (msg.sender === 'System') {
-                            console.log(`${time} ${colors.yellow}${msg.message}${colors.reset}`);
-                        } else {
-                            console.log(`${time} ${colors.green}${msg.sender}:${colors.reset} ${msg.message}`);
-                        }
-                    });
-                    console.log(`${colors.cyan}═══════════════════════════════════════${colors.reset}\n`);
-                } else {
-                    console.log(`${colors.yellow}${message.message}${colors.reset}`);
-                }
-                break;
-
-            case 'error':
-                console.log(`${colors.red}❌ ${message.message}${colors.reset}`);
-                break;
-
-            case 'join':
-                console.log(`${colors.green}🟢 ${message.message}${colors.reset}`);
-                break;
-
-            case 'leave':
-                console.log(`${colors.red}🔴 ${message.message}${colors.reset}`);
-                break;
-
-            case 'chat':
-                console.log(`${colors.dim}[${message.timestamp}]${colors.reset} ${colors.green}${message.sender}:${colors.reset} ${message.message}`);
-                break;
-
-            case 'userlist':
-                console.log(`\n${colors.cyan}👥 Online users: ${message.users.join(', ')}${colors.reset}\n`);
-                break;
-        }
-
-        // Show prompt if not in name registration
-        if (username) {
-            rl.prompt();
-        }
-    } catch (e) {
-        // Handle plain text messages (backward compatibility)
-        if (!username) {
-            console.log(data.toString());
-        } else {
-            process.stdout.clearLine();
-            process.stdout.cursorTo(0);
-            console.log(`\r${data}`);
-            rl.prompt();
-        }
+const handleChoice = async (choice) => {
+    switch (choice) {
+        case '1':
+            promptLogin();
+            break;
+        case '2':
+            promptRegister();
+            break;
+        case '3':
+            console.log('Goodbye!');
+            rl.close();
+            process.exit(0);
+        default:
+            console.log('Invalid option, please try again');
+            menu();
     }
-});
+};
 
-// Handle user input
-rl.on('line', async (input) => {
-    const trimmedInput = input.trim();
+const promptLogin = () => {
+    rl.question('Username: ', (username) => {
+        rl.question('Password: ', async (password) => {
+            try {
+                const response = await axios.post(`${BASE_URL}/login`, { 
+                    username, 
+                    password 
+                });
+                
+                token = response.data.token;
+                currentUser = response.data.user;
+                
+                console.log('\n✅ Login successful!');
+                console.log(`Welcome, ${currentUser.username}!`);
+                console.log('Token:', token.substring(0, 20) + '...');
+                
+                showAuthenticatedMenu();
+            } catch (err) {
+                console.error('❌ Login failed:', err.response?.data?.error || err.message);
+                menu();
+            }
+        });
+    });
+};
+
+const promptRegister = () => {
+    rl.question('Username: ', (username) => {
+        rl.question('Password (min 6 chars): ', async (password) => {
+            try {
+                const response = await axios.post(`${BASE_URL}/register`, { 
+                    username, 
+                    password 
+                });
+                
+                console.log('\n✅ Registration successful!');
+                console.log('You can now login with your credentials.');
+                menu();
+            } catch (err) {
+                console.error('❌ Registration failed:', err.response?.data?.error || err.message);
+                menu();
+            }
+        });
+    });
+};
+
+const showAuthenticatedMenu = () => {
+    console.log('\n=== Authenticated Menu ===');
+    console.log('1. Connect to Chat (WebSocket)');
+    console.log('2. Verify Token');
+    console.log('3. Logout');
     
-    if (!username) {
-        // Sending username
-        if (trimmedInput) {
-            ws.send(trimmedInput);
+    rl.question('\nChoose an option: ', async (choice) => {
+        switch (choice) {
+            case '1':
+                console.log('🔌 Ready to connect WebSocket with token...');
+                // This is where WebSocket connection would go
+                console.log('WebSocket connection not yet implemented');
+                showAuthenticatedMenu();
+                break;
+            case '2':
+                await verifyToken();
+                showAuthenticatedMenu();
+                break;
+            case '3':
+                token = null;
+                currentUser = null;
+                console.log('Logged out successfully');
+                menu();
+                break;
+            default:
+                console.log('Invalid option');
+                showAuthenticatedMenu();
         }
-        return;
+    });
+};
+
+const verifyToken = async () => {
+    try {
+        const response = await axios.post(`${BASE_URL}/verify`, {}, {
+            headers: { Authorization: `Bearer ${token}` }
+        });
+        console.log('✅ Token is valid!');
+        console.log('User:', response.data.user);
+    } catch (err) {
+        console.log('❌ Token is invalid or expired');
     }
+};
 
-    if (trimmedInput.toLowerCase() === '/exit' || trimmedInput.toLowerCase() === '/quit') {
-        console.log(`${colors.yellow}Disconnecting...${colors.reset}`);
-        ws.close();
-        process.exit(0);
-    } else if (trimmedInput.toLowerCase() === '/help') {
-        console.log(`\n${colors.cyan}Available commands:${colors.reset}`);
-        console.log('  /help  - Show this help message');
-        console.log('  /exit  - Exit the chat');
-        console.log('  /quit  - Exit the chat');
-        console.log('  Just type your message to chat\n');
-        rl.prompt();
-    } else if (trimmedInput) {
-        ws.send(trimmedInput);
-    } else {
-        rl.prompt();
-    }
-});
+// Start the app
+console.log('Welcome to Terminal Chat!');
+menu();
+```
 
-ws.on('error', (error) => {
-    console.error(`${colors.red}WebSocket error:${colors.reset}`, error.message);
-});
+---
 
-ws.on('close', (code, reason) => {
-    console.log(`\n${colors.yellow}Disconnected from server${colors.reset}`);
-    process.exit(0);
-});
+### 📦 Package.json for reference
 
-// Handle Ctrl+C gracefully
-process.on('SIGINT', () => {
-    console.log(`\n${colors.yellow}Disconnecting...${colors.reset}`);
-    ws.close();
-    process.exit(0);
-});
+```json
+{
+  "name": "terminal-chat",
+  "version": "1.0.0",
+  "description": "Terminal-based chat with JWT auth",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "nodemon src/server.js",
+    "client": "node client/index.js"
+  },
+  "dependencies": {
+    "axios": "^1.6.0",
+    "bcryptjs": "^2.4.3",
+    "express": "^4.18.2",
+    "jsonwebtoken": "^9.0.2",
+    "mongodb": "^6.3.0"
+  },
+  "devDependencies": {
+    "nodemon": "^3.0.1"
+  }
+}
+```
+
+### 🚀 Key Differences from Mongoose Version:
+
+1. **No Schema definitions** - We use the native driver's collection methods
+2. **Manual validation** - Created a `User.validate()` method instead of schema validation
+3. **Direct MongoDB operations** - Using `insertOne()`, `findOne()` etc.
+4. **Error handling** - Catching MongoDB specific errors (like duplicate key error 11000)
+5. **Index creation** - Manually creating indexes in the connection setup
+6. **ObjectId handling** - Need to manually import and use `ObjectId` from MongoDB
+
+### 🛠 To run:
+```bash
+# Install dependencies
+npm install
+
+# Make sure MongoDB is running
+mongod
+
+# In terminal 1 - Start server
+npm run dev
+
+# In terminal 2 - Start client
+npm run client
+```
+
+This keeps your folder structure exactly as specified while using native MongoDB instead of Mongoose. The code is production-ready with proper error handling, validation, and graceful shutdown.
