@@ -13,6 +13,7 @@ class Database {
             console.log('✅ Connected to MongoDB');
             
             await this.db.collection('users').createIndex({ username: 1 }, { unique: true });
+            console.log('✅ Indexes created');
             
             return this.db;
         } catch (err) {
@@ -25,6 +26,13 @@ class Database {
         if (!this.db) throw new Error('Database not initialized');
         return this.db;
     }
+    async close() {
+        if (this.client) {
+            await this.client.close();
+            console.log('📦 MongoDB connection closed');
+        }
+    }
 }
 
-export default new Database();
+const database = new Database();
+export default database;

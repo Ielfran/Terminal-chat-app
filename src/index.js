@@ -1,5 +1,6 @@
 import axios from 'axios';
 import readline from 'readline';
+import  { io } from 'socket.io-client';
 
 const rl = readline.createInterface({
   input: process.stdin,
@@ -9,7 +10,8 @@ const rl = readline.createInterface({
 const BASE_URL = 'http://localhost:3000';
 let token = null;
 let currentUser = null;
-
+let socket = null;
+let currentRoom = 'general';
 
 const menu = () => {
     console.log('\n=== Terminal Chat Client ===');
@@ -19,6 +21,17 @@ const menu = () => {
     rl.question('\nChoose an option: ', handleChoice);
 };
 
+const printMessage = (msg) => {
+    // 1. Move cursor to the beginning of the line and clear it
+    process.stdout.clearLine(0);
+    process.stdout.cursorTo(0);
+    
+    // 2. Print the actual message
+    console.log(msg);
+    
+    // 3. Redraw the prompt so the user can keep typing
+    rl.prompt(true); 
+};
 const handleChoice = async (choice) => {
     switch (choice) {
         case '1':
@@ -91,10 +104,8 @@ const showAuthenticatedMenu = () => {
     rl.question('\nChoose an option: ', async (choice) => {
         switch (choice) {
             case '1':
-                console.log('🔌 Ready to connect WebSocket with token...');
-                // This is where WebSocket connection would go
-                console.log('WebSocket connection not yet implemented');
-                showAuthenticatedMenu();
+                console.log('Connecting to WebSocket...');
+                connectWebSocket();
                 break;
             case '2':
                 await verifyToken();
@@ -125,6 +136,150 @@ const verifyToken = async () => {
     }
 };
 
-// Start the app
+const connectWebSocket = () => {
+    console.log('Connecting to chat server...');
+
+    socket = io('http://localhost:3000', {
+        auth: {token}
+    });
+    
+    socket.on('connect', () => {
+        console.log('✅ Connected to chat!');
+        console.log('📝 Type your messages (type /help for commands)');
+        
+        // Join default room
+        socket.emit('join-room', currentRoom);
+        
+        showChatInterface();
+    });
+
+    socket.on('online-users', (users) => {
+        console.clear();
+        console.log(`👥 Online (${users.length}): ${users.map(u => u.username).join(', ')}`);
+        console.log(`📍 Current room: #${currentRoom}\n`);
+    });
+
+    socket.on('room-message', (data) => {
+        printMessage(`💬 [#${data.roomId}] ${data.fromUsername}: ${data.message}`);
+    });
+
+    socket.on('private-message', (data) => {
+        printMessage(`📨 [Private from ${data.fromUsername}]: ${data.message}`);
+    });
+
+    socket.on('user-joined', (data) => {
+        printMessage(`🟢 ${data.username} joined #${data.roomId}`);
+    });
+
+    socket.on('user-typing', (data) => {
+        if (data.isTyping) {
+            printMessage(`✍️ ${data.username} is typing...`);
+        }
+    });
+
+    socket.on('error', (data) => {
+        printMessage(`❌ Error: ${data.message}`);
+    });
+
+    socket.on('disconnect', () => {
+        console.log('\n❌ Disconnected from server');
+        menu();
+    });
+
+}
+
+const showChatInterface = () => {
+    rl.setPrompt(`${currentUser.username}@${currentRoom}> `);
+    rl.prompt();
+   /*  rl.question('', (input) => {
+        if (input.startsWith('/')) {
+            handleCommand(input);
+        } else if (input.trim()) {
+            socket.emit('room-message', {
+                roomId: currentRoom,
+                message: input
+            });
+        }
+        rl.prompt();
+        //showChatInterface();
+    }); */
+};
+//Handles input globally once connected
+rl.on('line', async (input) => {
+    if (!socket || !socket.connected) return;
+
+    if (input.startsWith('/')) {
+        handleCommand(input);
+    } else if (input.trim()) {
+        socket.emit('room-message', {
+            roomId: currentRoom,
+            message: input
+        });
+    }
+    rl.prompt();
+});
+
+const handleCommand = (command) => {
+    const parts = command.split(' ');
+    const cmd = parts[0].toLowerCase();
+
+    switch (cmd) {
+        case '/help':
+            console.log('\n📋 Available commands:');
+            console.log('  /help     - Show this help');
+            console.log('  /rooms    - List available rooms');
+            console.log('  /join [room] - Join a room');
+            console.log('  /msg [user] [message] - Send private message');
+            console.log('  /users    - Show online users');
+            console.log('  /clear    - Clear screen');
+            console.log('  /logout   - Disconnect and logout');
+            console.log('  /quit     - Exit application\n');
+            break;
+
+        case '/join':
+            if (parts[1]) {
+                currentRoom = parts[1];
+                socket.emit('join-room', currentRoom);
+                console.log(`🚪 Joined room: #${currentRoom}`);
+            }
+            break;
+
+        case '/msg':
+            if (parts.length >= 3) {
+                const targetUser = parts[1];
+                const message = parts.slice(2).join(' ');
+                
+                // You'd need to map username to userId
+                // For now, we'll emit with username
+                socket.emit('private-message', {
+                    to: targetUser, // This should be userId
+                    message
+                });
+            }
+            break;
+
+        case '/users':
+            break;
+
+        case '/clear':
+            console.clear();
+            break;
+
+        case '/logout':
+            socket.disconnect();
+            token = null;
+            currentUser = null;
+            menu();
+            break;
+
+        case '/quit':
+            console.log('👋 Goodbye!');
+            process.exit(0);
+
+        default:
+            console.log('❌ Unknown command. Type /help for available commands.');
+    }
+};
+
 console.log('Welcome to Terminal Chat!');
 menu();

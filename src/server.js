@@ -1,31 +1,58 @@
+import http from 'http';
 import app from './app.js';
 import db from './config/db.js';
+import socketServer from './config/socket.js';
 
 const PORT = process.env.PORT || 3000;
+let server;
+async function startServer() {
+    try {
+        console.log('🚀 Starting server...');
+        server = http.createServer(app);
+        
+        await db.connect();
+        console.log('📊 Database connected successfully');
+        
+        socketServer.initialize(server);
 
-async function startServer()
-{
-    await db.connect();
+        // Then start the server
+        server.listen(PORT, () => {
+            console.log(`✅ Server running on port ${PORT}`);
+            console.log(`📝 Environment: ${process.env.NODE_ENV || 'development'}`);
+            console.log(`🔗 Local: http://localhost:${PORT}`);
+        });
 
-    app.listen(PORT, () => {
-        console.log(`Server running on port ${PORT}`);
-        console.log(`Environment: ${process.env.NODE_ENV || 'development'}`);
-    });
+        server.on('error', (error) => {
+            console.error('❌ Server error:', error);
+        });
+
+    } catch (err) {
+        console.error('❌ Failed to start server:', err);
+        process.exit(1);
+    }
 }
 
-startServer().catch(console.error);
+startServer();
 
+// Graceful shutdown
 process.on('SIGINT', async () => {
-    console.log('\nShutting down gracefully...');
-
-    if (db.client) {
-        await db.client.close();
-        console.log('MongoDB connection closed');
+    console.log('\n🛑 Shutting down gracefully...');
+    try {
+        server.close();
+        await db.close();
+        console.log('👋 Goodbye!');
+        process.exit(0);
+    } catch (err) {
+        console.error('Error during shutdown:', err);
+        process.exit(1);
     }
-    process.exit(0);
 });
 
-
+process.on('SIGTERM', async () => {
+    console.log('\n🛑 Received SIGTERM, shutting down...');
+    await db.close();
+    process.exit(0);
+});
 
 
 
