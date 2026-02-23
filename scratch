@@ -2,133 +2,285 @@
 import { Server } from 'socket.io';
 import authService from '../modules/auth/auth.service.js';
 
-class SocketServer {
-    constructor() {
-        this.io = null;
-        this.connectedUsers = new Map(); // userId -> socketId
-    }
+class SocketServer
+{
+  constructor()
+  {
+    this.io = null;
+    this.connectedUsers = new Map();
+    this.activeRooms = new Map();
+  }
 
-    initialize(server) {
-        this.io = new Server(server, {
-            cors: {
-                origin: "*",
-                methods: ["GET", "POST"]
-            }
+  initialize(server)
+  {
+    this.io = new Server(server, {
+      cors: {
+        origin: '*',
+        methods: ['GET', 'POST']
+      }
+    });
+
+    this.io.use(async (socket, next) => {
+      try {
+        const token = socket.handshake.auth.token;
+        if (!token) {
+            return next(new Error('Authentication required'));
+        }
+        const user = await authService.verifyToken(token);
+        socket.userId = user.id;
+        socket.username = user.username;
+        next();
+      } catch (err) {
+        next(new Error('Invalid token'));
+      }
+    });
+
+    this.io.on('connection', (socket) => {
+      this.handleConnection(socket);
+    });
+    console.log('WebSocket server initialized');
+    return this.io;
+  }
+
+  handleConnection(socket)
+  {
+    console.log(`User connected: ${socket.username} (${socket.userId})`);
+
+    this.connectedUsers.set(socket.userId, {
+      socketId: socket.id,
+      username: socket.username,
+      joinedAt: new Date()
+    });
+
+    socket.emit('online-users', this.getOnlineUsers());
+
+    this.broadcastOnlineUsers();
+
+    socket.on('join-chat', (data) => {
+      try {
+        const { chatId, chatType } = data;
+
+        // Leave all previous rooms except the default socket room
+        const rooms = Array.from(socket.rooms);
+        rooms.forEach(room => {
+          if (room !== socket.id) {
+            socket.leave(room);
+          }
         });
 
-        // Authentication middleware for Socket.IO
-        this.io.use(async (socket, next) => {
-            try {
-                const token = socket.handshake.auth.token;
-                if (!token) {
-                    return next(new Error('Authentication required'));
-                }
-
-                const user = await authService.verifyToken(token);
-                socket.userId = user.id;
-                socket.username = user.username;
-                next();
-            } catch (err) {
-                next(new Error('Invalid token'));
-            }
-        });
-
-        this.io.on('connection', (socket) => {
-            this.handleConnection(socket);
-        });
-
-        console.log('🔌 WebSocket server initialized');
-        return this.io;
-    }
-
-    handleConnection(socket) {
-        console.log(`👤 User connected: ${socket.username} (${socket.userId})`);
+        const roomName = `${chatType}:${chatId}`;
+        socket.join(roomName);
         
-        // Store user connection
-        this.connectedUsers.set(socket.userId, {
-            socketId: socket.id,
+        if (!this.activeRooms.has(roomName)) {
+          this.activeRooms.set(roomName, new Set());
+        }    
+
+        this.activeRooms.get(roomName).add(socket.userId);
+
+        socket.to(roomName).emit('user-joined', {
+          userId: socket.userId,
+          username: socket.username,
+          chatId,
+          chatType
+        });
+
+        socket.emit('joined-chat', {
+          chatId,
+          chatType,
+          message: `You joined ${chatType} chat: ${chatId}`
+        });
+
+        console.log(`${socket.username} joined ${chatType} chat: ${chatId}`);
+      } catch (err) {
+        socket.emit('error', { message: 'Failed to join chat: ' + err.message });
+      }
+    });
+
+    socket.on('join-room', (roomId) => {
+      try {
+        socket.join(roomId);
+        console.log(`${socket.username} joined room: ${roomId}`);
+
+        // Track in active rooms (for backward compatibility)
+        const roomName = `room:${roomId}`;
+        if (!this.activeRooms.has(roomName)) {
+          this.activeRooms.set(roomName, new Set());
+        }
+        this.activeRooms.get(roomName).add(socket.userId);
+
+        socket.to(roomId).emit('user-joined', {
+          userId: socket.userId,
+          username: socket.username,
+          roomId
+        });
+      } catch (err) {
+        socket.emit('error', { message: 'Failed to join room: ' + err.message });
+      }
+    });
+
+    // New handler for send-message (used by updated client)
+    socket.on('send-message', (data) => {
+      try {
+        const { chatId, chatType, message } = data;
+        const roomName = `${chatType}:${chatId}`;
+        
+        // Verify room exists
+        if (!this.activeRooms.has(roomName)) {
+          socket.emit('error', { message: 'Chat room does not exist' });
+          return;
+        }
+        
+        const messageData = {
+          id: Date.now().toString(),
+          from: socket.userId,
+          fromUsername: socket.username,
+          message,
+          timestamp: new Date(),
+          chatId,
+          chatType
+        };
+
+        this.io.to(roomName).emit('new-message', messageData);
+      } catch (err) {
+        socket.emit('error', { message: 'Failed to send message: ' + err.message });
+      }
+    });
+
+    socket.on('private-message', async (data) => {
+      try {
+        const { to, message } = data;
+        const recipient = this.connectedUsers.get(to);
+
+        if (recipient) {
+          this.io.to(recipient.socketId).emit('private-message', {
+            from: socket.userId,
+            fromUsername: socket.username,
+            message,
+            timestamp: new Date()
+          });
+        } else {
+          socket.emit('error', { message: 'User is offline' });
+        }
+      } catch (err) {
+        socket.emit('error', { message: 'Failed to send private message: ' + err.message });
+      }
+    });
+
+    socket.on('room-message', async (data) => {
+      try {
+        const { roomId, message } = data;
+
+        // Verify room has members
+        const roomName = `room:${roomId}`;
+        if (!this.activeRooms.has(roomName)) {
+          socket.emit('error', { message: 'Room does not exist' });
+          return;
+        }
+
+        this.io.to(roomId).emit('room-message', {
+          from: socket.userId,
+          fromUsername: socket.username,
+          message,
+          roomId,
+          timestamp: new Date()
+        });
+      } catch (err) {
+        socket.emit('error', { message: 'Failed to send room message: ' + err.message });
+      }
+    });
+
+    // New handler for getting users in a specific chat
+    socket.on('get-chat-users', (data) => {
+      try {
+        const { chatId, chatType } = data;
+        const roomName = `${chatType}:${chatId}`;
+        
+        const usersInChat = this.activeRooms.get(roomName) || new Set();
+        const userList = Array.from(usersInChat).map(userId => ({
+          id: userId,
+          username: this.connectedUsers.get(userId)?.username
+        })).filter(u => u.username);
+
+        socket.emit('chat-users', userList);
+      } catch (err) {
+        socket.emit('error', { message: 'Failed to get chat users: ' + err.message });
+      }
+    });
+
+    socket.on('typing', (data) => {
+      try {
+        const { roomId, chatId, chatType, isTyping } = data;
+        
+        // Support both old and new formats
+        if (roomId) {
+          socket.to(roomId).emit('user-typing', {
+            userId: socket.userId,
             username: socket.username,
-            joinedAt: new Date()
-        });
+            isTyping
+          });
+        } else if (chatId && chatType) {
+          const roomName = `${chatType}:${chatId}`;
+          socket.to(roomName).emit('user-typing', {
+            userId: socket.userId,
+            username: socket.username,
+            isTyping,
+            chatId,
+            chatType
+          });
+        }
+      } catch (err) {
+        // Silent fail for typing indicators
+      }
+    });
 
-        // Broadcast online users to everyone
-        this.broadcastOnlineUsers();
+    socket.on('disconnect', () => {
+      console.log(`User disconnected: ${socket.username}`);
+      
+      // Remove from all active rooms
+      this.activeRooms.forEach((users, roomName) => {
+        if (users.has(socket.userId)) {
+          users.delete(socket.userId);
+          
+          // Clean up empty rooms
+          if (users.size === 0) {
+            this.activeRooms.delete(roomName);
+          }
+          
+          // Notify others in the room
+          this.io.to(roomName).emit('user-left', {
+            userId: socket.userId,
+            username: socket.username,
+            roomName
+          });
+        }
+      });
+      
+      this.connectedUsers.delete(socket.userId);
+      this.broadcastOnlineUsers();
+    });
+  }
 
-        // Handle joining a room
-        socket.on('join-room', (roomId) => {
-            socket.join(roomId);
-            console.log(`${socket.username} joined room: ${roomId}`);
-            
-            // Notify room members
-            socket.to(roomId).emit('user-joined', {
-                userId: socket.userId,
-                username: socket.username,
-                roomId
-            });
-        });
+  getOnlineUsers()
+  {
+    return Array.from(this.connectedUsers.entries()).map(([id, data]) => ({
+      id,
+      username: data.username
+    }));
+  }
 
-        // Handle private messages
-        socket.on('private-message', async (data) => {
-            const { to, message } = data;
-            const recipient = this.connectedUsers.get(to);
-            
-            if (recipient) {
-                this.io.to(recipient.socketId).emit('private-message', {
-                    from: socket.userId,
-                    fromUsername: socket.username,
-                    message,
-                    timestamp: new Date()
-                });
-            } else {
-                socket.emit('error', { message: 'User is offline' });
-            }
-        });
-
-        // Handle room messages
-        socket.on('room-message', (data) => {
-            const { roomId, message } = data;
-            
-            this.io.to(roomId).emit('room-message', {
-                from: socket.userId,
-                fromUsername: socket.username,
-                message,
-                roomId,
-                timestamp: new Date()
-            });
-        });
-
-        // Handle typing indicators
-        socket.on('typing', (data) => {
-            const { roomId, isTyping } = data;
-            socket.to(roomId).emit('user-typing', {
-                userId: socket.userId,
-                username: socket.username,
-                isTyping
-            });
-        });
-
-        // Handle disconnection
-        socket.on('disconnect', () => {
-            console.log(`👋 User disconnected: ${socket.username}`);
-            this.connectedUsers.delete(socket.userId);
-            this.broadcastOnlineUsers();
-        });
-    }
-
-    broadcastOnlineUsers() {
-        const users = Array.from(this.connectedUsers.entries()).map(([id, data]) => ({
-            id,
-            username: data.username
-        }));
-        
-        this.io.emit('online-users', users);
-    }
+  broadcastOnlineUsers()
+  {
+    const users = this.getOnlineUsers();
+    this.io.emit('online-users', users);
+  }
 }
 
 export default new SocketServer();
 ```
 
-### 3. Update Server Entry (`src/server.js`)
+---
+
+## 📁 **Updated `src/server.js`**
 
 ```javascript
 import http from 'http';
@@ -137,31 +289,33 @@ import db from './config/db.js';
 import socketServer from './config/socket.js';
 
 const PORT = process.env.PORT || 3000;
+let server;
 
 async function startServer() {
     try {
-        // Connect to MongoDB
+        console.log('🚀 Starting server...');
+        
+        // Connect to database first
         await db.connect();
+        console.log('📊 Database connected successfully');
         
         // Create HTTP server
-        const server = http.createServer(app);
+        server = http.createServer(app);
         
-        // Initialize Socket.IO
+        // Initialize Socket.IO with the HTTP server
         socketServer.initialize(server);
-        
-        // Start server
+        console.log('🔌 WebSocket server initialized');
+
+        // Start the server
         server.listen(PORT, () => {
-            console.log(`✅ HTTP Server running on port ${PORT}`);
-            console.log(`🔌 WebSocket server ready`);
+            console.log(`✅ Server running on port ${PORT}`);
             console.log(`📝 Environment: ${process.env.NODE_ENV || 'development'}`);
+            console.log(`🔗 Local: http://localhost:${PORT}`);
+            console.log(`🔌 WebSocket: ws://localhost:${PORT}`);
         });
 
-        // Graceful shutdown
-        process.on('SIGINT', async () => {
-            console.log('\n🛑 Shutting down...');
-            server.close();
-            await db.close();
-            process.exit(0);
+        server.on('error', (error) => {
+            console.error('❌ Server error:', error);
         });
 
     } catch (err) {
@@ -171,13 +325,43 @@ async function startServer() {
 }
 
 startServer();
+
+// Graceful shutdown
+process.on('SIGINT', async () => {
+    console.log('\n🛑 Shutting down gracefully...');
+    try {
+        if (server) {
+            server.close(() => {
+                console.log('✅ HTTP server closed');
+            });
+        }
+        await db.close();
+        console.log('👋 Goodbye!');
+        process.exit(0);
+    } catch (err) {
+        console.error('Error during shutdown:', err);
+        process.exit(1);
+    }
+});
+
+process.on('SIGTERM', async () => {
+    console.log('\n🛑 Received SIGTERM, shutting down...');
+    try {
+        if (server) {
+            server.close();
+        }
+        await db.close();
+        process.exit(0);
+    } catch (err) {
+        console.error('Error during shutdown:', err);
+        process.exit(1);
+    }
+});
 ```
 
 ---
 
-## **Phase 2: Enhanced Client with Real Chat**
-
-### 4. Update Client (`client/index.js`)
+## 📁 **Updated `client/index.js`**
 
 ```javascript
 import axios from 'axios';
@@ -185,8 +369,9 @@ import readline from 'readline';
 import { io } from 'socket.io-client';
 
 const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stdout
+  input: process.stdin,
+  output: process.stdout,
+  terminal: true  // Enable terminal features
 });
 
 const BASE_URL = 'http://localhost:3000';
@@ -194,13 +379,49 @@ let token = null;
 let currentUser = null;
 let socket = null;
 let currentRoom = 'general';
+let currentChat = {
+  id: 'general',
+  type: 'room'
+};
+
+// Mock data for available chats
+const availablePersonalChats = [
+  { id: 'user1', name: 'Alice' },
+  { id: 'user2', name: 'Bob' },
+  { id: 'user3', name: 'Charlie' }
+];
+
+const availableGroups = [
+  { id: 'group1', name: 'General', code: 'GEN123' },
+  { id: 'group2', name: 'Tech Talk', code: 'TECH456' },
+  { id: 'group3', name: 'Gaming', code: 'GAME789' }
+];
 
 const menu = () => {
-    console.log('\n📱 === Terminal Chat Client ===');
+    console.log('\n=== Terminal Chat Client ===');
     console.log('1. Login');
     console.log('2. Register');
     console.log('3. Exit');
-    rl.question('\n👉 Choose an option: ', handleChoice);
+    rl.question('\nChoose an option: ', handleChoice);
+};
+
+const printMessage = (msg) => {
+    // Save current prompt state
+    rl.pause();
+    
+    // Move cursor to the beginning of the line and clear it
+    process.stdout.clearLine(0);
+    process.stdout.cursorTo(0);
+    
+    // Print the actual message
+    console.log(msg);
+    
+    // Resume and redraw prompt
+    rl.resume();
+    if (currentUser) {
+        rl.setPrompt(`${currentUser.username}@${currentRoom}> `);
+    }
+    rl.prompt(true);
 };
 
 const handleChoice = async (choice) => {
@@ -212,18 +433,18 @@ const handleChoice = async (choice) => {
             promptRegister();
             break;
         case '3':
-            console.log('👋 Goodbye!');
+            console.log('Goodbye!');
             rl.close();
             process.exit(0);
         default:
-            console.log('❌ Invalid option');
+            console.log('Invalid option, please try again');
             menu();
     }
 };
 
 const promptLogin = () => {
-    rl.question('👤 Username: ', (username) => {
-        rl.question('🔑 Password: ', async (password) => {
+    rl.question('Username: ', (username) => {
+        rl.question('Password: ', async (password) => {
             try {
                 const response = await axios.post(`${BASE_URL}/login`, { 
                     username, 
@@ -233,8 +454,11 @@ const promptLogin = () => {
                 token = response.data.token;
                 currentUser = response.data.user;
                 
-                console.log(`\n✅ Welcome back, ${currentUser.username}!`);
-                connectWebSocket();
+                console.log('\n✅ Login successful!');
+                console.log(`Welcome, ${currentUser.username}!`);
+                console.log('Token:', token.substring(0, 20) + '...');
+                
+                showAuthenticatedMenu();
             } catch (err) {
                 console.error('❌ Login failed:', err.response?.data?.error || err.message);
                 menu();
@@ -244,11 +468,12 @@ const promptLogin = () => {
 };
 
 const promptRegister = () => {
-    rl.question('👤 Username: ', (username) => {
-        rl.question('🔑 Password (min 6 chars): ', async (password) => {
+    rl.question('Username: ', (username) => {
+        rl.question('Password (min 6 chars): ', async (password) => {
             try {
                 await axios.post(`${BASE_URL}/register`, { username, password });
-                console.log('\n✅ Registration successful! Please login.');
+                console.log('\n✅ Registration successful!');
+                console.log('You can now login with your credentials.');
                 menu();
             } catch (err) {
                 console.error('❌ Registration failed:', err.response?.data?.error || err.message);
@@ -258,49 +483,215 @@ const promptRegister = () => {
     });
 };
 
-const connectWebSocket = () => {
-    console.log('🔌 Connecting to chat server...');
+const showAuthenticatedMenu = () => {
+    console.log('\n=== Authenticated Menu ===');
+    console.log('1. 💬 Start Personal Chat');
+    console.log('2. 👥 Join Group Chat');
+    console.log('3. 🔌 Connect to General Chat (WebSocket)');
+    console.log('4. 🔑 Verify Token');
+    console.log('5. 🚪 Logout');
     
+    rl.question('\nChoose an option: ', async (choice) => {
+        switch (choice) {
+            case '1':
+                showPersonalChats();
+                break;
+            case '2':
+                showGroups();
+                break;
+            case '3':
+                console.log('Connecting to WebSocket...');
+                connectWebSocket();
+                break;
+            case '4':
+                await verifyToken();
+                showAuthenticatedMenu();
+                break;
+            case '5':
+                logout();
+                break;
+            default:
+                console.log('Invalid option');
+                showAuthenticatedMenu();
+        }
+    });
+};
+
+const showPersonalChats = () => {
+    console.log('\n=== Available Users for Personal Chat ===');
+    availablePersonalChats.forEach((user, index) => {
+        console.log(`${index + 1}. ${user.name} (ID: ${user.id})`);
+    });
+    console.log('0. Back to Main Menu');
+    
+    rl.question('\n👉 Select user number or enter user ID: ', (input) => {
+        if (input === '0') {
+            showAuthenticatedMenu();
+            return;
+        }
+        
+        let userId = input;
+        if (!isNaN(input) && input > 0 && input <= availablePersonalChats.length) {
+            userId = availablePersonalChats[parseInt(input) - 1].id;
+        }
+        
+        startPersonalChat(userId);
+    });
+};
+
+const showGroups = () => {
+    console.log('\n=== Available Groups ===');
+    availableGroups.forEach((group, index) => {
+        console.log(`${index + 1}. ${group.name} (Code: ${group.code})`);
+    });
+    console.log('0. Back to Main Menu');
+    
+    rl.question('\n👉 Select group number or enter group code: ', (input) => {
+        if (input === '0') {
+            showAuthenticatedMenu();
+            return;
+        }
+        
+        let groupId = input;
+        if (!isNaN(input) && input > 0 && input <= availableGroups.length) {
+            groupId = availableGroups[parseInt(input) - 1].id;
+        }
+        
+        joinGroupChat(groupId);
+    });
+};
+
+const startPersonalChat = (userId) => {
+    const user = availablePersonalChats.find(u => u.id === userId) || { name: userId };
+    
+    currentChat = {
+        id: userId,
+        type: 'personal'
+    };
+    currentRoom = `personal:${userId}`;
+    
+    console.log(`\n🔐 Starting personal chat with ${user.name}...`);
+    
+    if (!socket || !socket.connected) {
+        connectWebSocket(true, userId, 'personal');
+    } else {
+        socket.emit('join-chat', {
+            chatId: userId,
+            chatType: 'personal'
+        });
+        socket.emit('get-chat-users', {
+            chatId: userId,
+            chatType: 'personal'
+        });
+    }
+};
+
+const joinGroupChat = (groupId) => {
+    const group = availableGroups.find(g => g.id === groupId) || { name: groupId };
+    
+    currentChat = {
+        id: groupId,
+        type: 'group'
+    };
+    currentRoom = `group:${groupId}`;
+    
+    console.log(`\n🔐 Joining group ${group.name}...`);
+    
+    if (!socket || !socket.connected) {
+        connectWebSocket(true, groupId, 'group');
+    } else {
+        socket.emit('join-chat', {
+            chatId: groupId,
+            chatType: 'group'
+        });
+        socket.emit('get-chat-users', {
+            chatId: groupId,
+            chatType: 'group'
+        });
+    }
+};
+
+const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) => {
+    console.log('Connecting to chat server...');
+
     socket = io('http://localhost:3000', {
         auth: { token }
     });
-
+    
     socket.on('connect', () => {
         console.log('✅ Connected to chat!');
+        
+        if (joinSpecific && chatId && chatType) {
+            socket.emit('join-chat', {
+                chatId,
+                chatType
+            });
+            currentChat = { id: chatId, type: chatType };
+            currentRoom = `${chatType}:${chatId}`;
+        } else {
+            socket.emit('join-room', currentRoom);
+        }
+        
         console.log('📝 Type your messages (type /help for commands)');
-        
-        // Join default room
-        socket.emit('join-room', currentRoom);
-        
-        showChatInterface();
+        rl.setPrompt(`${currentUser.username}@${currentRoom}> `);
+        rl.prompt();
     });
 
     socket.on('online-users', (users) => {
         console.clear();
         console.log(`👥 Online (${users.length}): ${users.map(u => u.username).join(', ')}`);
-        console.log(`📍 Current room: #${currentRoom}\n`);
+        console.log(`📍 Current: ${currentRoom}\n`);
+        rl.prompt();
+    });
+
+    socket.on('new-message', (data) => {
+        if (data.from !== currentUser.id) {
+            printMessage(`💬 [${data.chatType}] ${data.fromUsername}: ${data.message}`);
+        }
     });
 
     socket.on('room-message', (data) => {
-        console.log(`💬 [${data.roomId}] ${data.fromUsername}: ${data.message}`);
+        if (data.from !== currentUser.id) {
+            printMessage(`💬 [#${data.roomId}] ${data.fromUsername}: ${data.message}`);
+        }
     });
 
     socket.on('private-message', (data) => {
-        console.log(`📨 [Private from ${data.fromUsername}]: ${data.message}`);
+        if (data.from !== currentUser.id) {
+            printMessage(`📨 [Private from ${data.fromUsername}]: ${data.message}`);
+        }
     });
 
     socket.on('user-joined', (data) => {
-        console.log(`🟢 ${data.username} joined #${data.roomId}`);
+        if (data.userId !== currentUser.id) {
+            printMessage(`🟢 ${data.username} joined the chat`);
+        }
+    });
+
+    socket.on('user-left', (data) => {
+        if (data.userId !== currentUser.id) {
+            printMessage(`🔴 ${data.username} left the chat`);
+        }
+    });
+
+    socket.on('joined-chat', (data) => {
+        printMessage(`\n✅ ${data.message}`);
+    });
+
+    socket.on('chat-users', (users) => {
+        if (users.length > 0) {
+            printMessage(`\n👥 Users in this chat: ${users.map(u => u.username).join(', ')}`);
+        }
     });
 
     socket.on('user-typing', (data) => {
-        if (data.isTyping) {
-            console.log(`✍️ ${data.username} is typing...`);
+        if (data.userId !== currentUser.id && data.isTyping) {
+            printMessage(`✍️ ${data.username} is typing...`);
         }
     });
 
     socket.on('error', (data) => {
-        console.log(`❌ Error: ${data.message}`);
+        printMessage(`❌ Error: ${data.message}`);
     });
 
     socket.on('disconnect', () => {
@@ -309,20 +700,53 @@ const connectWebSocket = () => {
     });
 };
 
-const showChatInterface = () => {
-    rl.question('', (input) => {
-        if (input.startsWith('/')) {
-            handleCommand(input);
-        } else if (input.trim()) {
-            // Send message to current room
+const verifyToken = async () => {
+    try {
+        const response = await axios.post(`${BASE_URL}/verify`, {}, {
+            headers: { Authorization: `Bearer ${token}` }
+        });
+        console.log('✅ Token is valid!');
+        console.log('User:', response.data.user);
+    } catch (err) {
+        console.log('❌ Token is invalid or expired');
+    }
+};
+
+const logout = () => {
+    if (socket) {
+        socket.disconnect();
+    }
+    token = null;
+    currentUser = null;
+    currentChat = { id: 'general', type: 'room' };
+    currentRoom = 'general';
+    console.log('✅ Logged out successfully');
+    menu();
+};
+
+// Handle input globally once connected
+rl.on('line', async (input) => {
+    if (!socket || !socket.connected) return;
+
+    if (input.startsWith('/')) {
+        handleCommand(input);
+    } else if (input.trim()) {
+        // Use the appropriate emit based on current chat type
+        if (currentChat.type === 'personal' || currentChat.type === 'group') {
+            socket.emit('send-message', {
+                chatId: currentChat.id,
+                chatType: currentChat.type,
+                message: input
+            });
+        } else {
             socket.emit('room-message', {
                 roomId: currentRoom,
                 message: input
             });
         }
-        showChatInterface();
-    });
-};
+    }
+    rl.prompt();
+});
 
 const handleCommand = (command) => {
     const parts = command.split(' ');
@@ -331,51 +755,60 @@ const handleCommand = (command) => {
     switch (cmd) {
         case '/help':
             console.log('\n📋 Available commands:');
-            console.log('  /help     - Show this help');
-            console.log('  /rooms    - List available rooms');
+            console.log('  /help        - Show this help');
+            console.log('  /rooms       - List available rooms');
             console.log('  /join [room] - Join a room');
-            console.log('  /msg [user] [message] - Send private message');
-            console.log('  /users    - Show online users');
-            console.log('  /clear    - Clear screen');
-            console.log('  /logout   - Disconnect and logout');
-            console.log('  /quit     - Exit application\n');
+            console.log('  /personal    - List personal chats');
+            console.log('  /groups      - List group chats');
+            console.log('  /users       - Show users in current chat');
+            console.log('  /clear       - Clear screen');
+            console.log('  /back        - Return to main menu');
+            console.log('  /logout      - Disconnect and logout');
+            console.log('  /quit        - Exit application\n');
             break;
 
         case '/join':
             if (parts[1]) {
                 currentRoom = parts[1];
+                currentChat = { id: parts[1], type: 'room' };
                 socket.emit('join-room', currentRoom);
                 console.log(`🚪 Joined room: #${currentRoom}`);
+                rl.setPrompt(`${currentUser.username}@${currentRoom}> `);
             }
             break;
 
-        case '/msg':
-            if (parts.length >= 3) {
-                const targetUser = parts[1];
-                const message = parts.slice(2).join(' ');
-                
-                // You'd need to map username to userId
-                // For now, we'll emit with username
-                socket.emit('private-message', {
-                    to: targetUser, // This should be userId
-                    message
-                });
-            }
+        case '/personal':
+            showPersonalChats();
+            break;
+
+        case '/groups':
+            showGroups();
             break;
 
         case '/users':
-            // Users are already shown in the header
+            if (currentChat.type === 'personal' || currentChat.type === 'group') {
+                socket.emit('get-chat-users', {
+                    chatId: currentChat.id,
+                    chatType: currentChat.type
+                });
+            } else {
+                console.log('👥 Users in general chat - use /personal or /groups for specific chats');
+            }
             break;
 
         case '/clear':
             console.clear();
             break;
 
+        case '/back':
+            if (socket) {
+                socket.disconnect();
+            }
+            showAuthenticatedMenu();
+            break;
+
         case '/logout':
-            socket.disconnect();
-            token = null;
-            currentUser = null;
-            menu();
+            logout();
             break;
 
         case '/quit':
@@ -388,207 +821,5 @@ const handleCommand = (command) => {
 };
 
 // Start the app
-console.log('🎉 Welcome to Terminal Chat!');
+console.log('Welcome to Terminal Chat!');
 menu();
-```
-
----
-
-## **Phase 3: Message Persistence**
-
-### 5. Create Message Model & Repository
-
-**`src/modules/message/message.model.js`**
-```javascript
-class Message {
-    static validate(messageData) {
-        if (!messageData.content || typeof messageData.content !== 'string') {
-            throw new Error('Message content is required');
-        }
-        if (!messageData.senderId) {
-            throw new Error('Sender ID is required');
-        }
-        return true;
-    }
-}
-
-export default Message;
-```
-
-**`src/modules/message/message.repository.js`**
-```javascript
-import db from '../../config/db.js';
-import Message from './message.model.js';
-import { ObjectId } from 'mongodb';
-
-class MessageRepository {
-    constructor() {
-        this.getCollection = () => db.getDb().collection('messages');
-    }
-
-    async createMessage(messageData) {
-        Message.validate(messageData);
-        
-        const message = {
-            ...messageData,
-            createdAt: new Date(),
-            readBy: []
-        };
-
-        try {
-            const result = await this.getCollection().insertOne(message);
-            return { ...message, _id: result.insertedId };
-        } catch (err) {
-            console.error('Failed to save message:', err);
-            throw new Error('Failed to save message');
-        }
-    }
-
-    async getRoomMessages(roomId, limit = 50) {
-        try {
-            return await this.getCollection()
-                .find({ roomId })
-                .sort({ createdAt: -1 })
-                .limit(limit)
-                .toArray();
-        } catch (err) {
-            console.error('Failed to get messages:', err);
-            throw new Error('Failed to get messages');
-        }
-    }
-
-    async getPrivateMessages(userId1, userId2, limit = 50) {
-        try {
-            return await this.getCollection()
-                .find({
-                    $or: [
-                        { senderId: userId1, recipientId: userId2 },
-                        { senderId: userId2, recipientId: userId1 }
-                    ],
-                    type: 'private'
-                })
-                .sort({ createdAt: -1 })
-                .limit(limit)
-                .toArray();
-        } catch (err) {
-            console.error('Failed to get private messages:', err);
-            throw new Error('Failed to get private messages');
-        }
-    }
-}
-
-export default new MessageRepository();
-```
-
----
-
-## **Phase 4: Room Management**
-
-### 6. Create Room Model & Repository
-
-**`src/modules/room/room.model.js`**
-```javascript
-class Room {
-    static validate(roomData) {
-        if (!roomData.name || typeof roomData.name !== 'string') {
-            throw new Error('Room name is required');
-        }
-        return true;
-    }
-}
-
-export default Room;
-```
-
-**`src/modules/room/room.repository.js`**
-```javascript
-import db from '../../config/db.js';
-import Room from './room.model.js';
-import { ObjectId } from 'mongodb';
-
-class RoomRepository {
-    constructor() {
-        this.getCollection = () => db.getDb().collection('rooms');
-    }
-
-    async createRoom(roomData) {
-        Room.validate(roomData);
-        
-        const room = {
-            name: roomData.name,
-            description: roomData.description || '',
-            createdBy: roomData.createdBy,
-            isPrivate: roomData.isPrivate || false,
-            members: [roomData.createdBy],
-            createdAt: new Date()
-        };
-
-        try {
-            const result = await this.getCollection().insertOne(room);
-            return { ...room, _id: result.insertedId };
-        } catch (err) {
-            if (err.code === 11000) {
-                throw new Error('Room already exists');
-            }
-            throw err;
-        }
-    }
-
-    async getAllRooms() {
-        try {
-            return await this.getCollection()
-                .find({})
-                .sort({ createdAt: -1 })
-                .toArray();
-        } catch (err) {
-            console.error('Failed to get rooms:', err);
-            throw new Error('Failed to get rooms');
-        }
-    }
-
-    async addMember(roomId, userId) {
-        try {
-            await this.getCollection().updateOne(
-                { _id: new ObjectId(roomId) },
-                { $addToSet: { members: userId } }
-            );
-        } catch (err) {
-            console.error('Failed to add member:', err);
-            throw new Error('Failed to add member to room');
-        }
-    }
-}
-
-export default new RoomRepository();
-```
-
----
-
-## **Phase 5: API Endpoints for Rooms & Messages**
-
-### 7. Add Room Controller & Routes
-
-**`src/modules/room/room.controller.js`**
-```javascript
-import roomRepository from './room.repository.js';
-
-export const createRoom = async (req, res) => {
-    try {
-        const room = await roomRepository.createRoom({
-            ...req.body,
-            createdBy: req.user.id  // You'd need auth middleware for this
-        });
-        res.status(201).json(room);
-    } catch (err) {
-        res.status(400).json({ error: err.message });
-    }
-};
-
-export const getRooms = async (req, res) => {
-    try {
-        const rooms = await roomRepository.getAllRooms();
-        res.json(rooms);
-    } catch (err) {
-        res.status(500).json({ error: err.message });
-    }
-};

@@ -8,18 +8,20 @@ let server;
 async function startServer() {
     try {
         console.log('🚀 Starting server...');
-        server = http.createServer(app);
         
         await db.connect();
         console.log('📊 Database connected successfully');
         
+        server = http.createServer(app);
+        
         socketServer.initialize(server);
-
+        console.log('Websocket server initialized successfully');
         // Then start the server
         server.listen(PORT, () => {
             console.log(`✅ Server running on port ${PORT}`);
             console.log(`📝 Environment: ${process.env.NODE_ENV || 'development'}`);
             console.log(`🔗 Local: http://localhost:${PORT}`);
+            console.log(`WebSocket: ws://localhost:${PORT}`);
         });
 
         server.on('error', (error) => {
@@ -38,7 +40,12 @@ startServer();
 process.on('SIGINT', async () => {
     console.log('\n🛑 Shutting down gracefully...');
     try {
-        server.close();
+
+        if (server) {
+            server.close(() => {
+                console.log('HTTP server closed');
+            });
+        }
         await db.close();
         console.log('👋 Goodbye!');
         process.exit(0);
@@ -50,8 +57,16 @@ process.on('SIGINT', async () => {
 
 process.on('SIGTERM', async () => {
     console.log('\n🛑 Received SIGTERM, shutting down...');
-    await db.close();
-    process.exit(0);
+    try {
+        if (server) {
+            server.close();
+        }
+        await db.close();
+        process.exit(0);
+    } catch (err) {
+        console.error('Error during shutdown:', err);
+        process.exit(1);
+    }
 });
 
 
