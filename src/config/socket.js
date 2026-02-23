@@ -115,7 +115,7 @@ class SocketServer
       }
     });
 
-    //send message handler
+    //send message handler - FIXED: Emit 'new-message' instead of 'room-message'
     socket.on('send-message', (data) => {
       try {
         const { chatId, chatType , message } = data;
@@ -136,7 +136,8 @@ class SocketServer
           chatType
         };
 
-        this.io.to(roomName).emit('room-message', messageData);
+        // FIXED: Emit 'new-message' instead of 'room-message'
+        this.io.to(roomName).emit('new-message', messageData);
       } catch (err) {
         socket.emit('error', { message: 'Failed to send message:' + err.message });
       }
@@ -183,9 +184,27 @@ class SocketServer
       }
     });
 
+    // Add handler for get-chat-users
+    socket.on('get-chat-users', (data) => {
+      try {
+        const { chatId, chatType } = data;
+        const roomName = `${chatType}:${chatId}`;
+        
+        const usersInChat = this.activeRooms.get(roomName) || new Set();
+        const userList = Array.from(usersInChat).map(userId => ({
+          id: userId,
+          username: this.connectedUsers.get(userId)?.username
+        })).filter(u => u.username);
+
+        socket.emit('chat-users', userList);
+      } catch (err) {
+        socket.emit('error', { message: 'Failed to get chat users: ' + err.message });
+      }
+    });
+
     socket.on('typing', (data) => {
       try {
-        const { roomId, chatId, chatType,isTyping } = data;
+        const { roomId, chatId, chatType, isTyping } = data;
         if (roomId) {
           socket.to(roomId).emit('user-typing', {
             userId: socket.userId,

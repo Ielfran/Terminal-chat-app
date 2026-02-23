@@ -1,6 +1,6 @@
 import axios from 'axios';
 import readline from 'readline';
-import  { io } from 'socket.io-client';
+import { io } from 'socket.io-client';
 
 const rl = readline.createInterface({
   input: process.stdin,
@@ -18,6 +18,18 @@ let currentChat = {
     type: 'room'
 };
 
+// Mock data for available chats
+const availablePersonalChats = [
+  { id: 'user1', name: 'Alice' },
+  { id: 'user2', name: 'Bob' },
+  { id: 'user3', name: 'Charlie' }
+];
+
+const availableGroups = [
+  { id: 'group1', name: 'General', code: 'GEN123' },
+  { id: 'group2', name: 'Tech Talk', code: 'TECH456' },
+  { id: 'group3', name: 'Gaming', code: 'GAME789' }
+];
 
 const menu = () => {
     console.log('\n=== Terminal Chat Client ===');
@@ -30,19 +42,20 @@ const menu = () => {
 const printMessage = (msg) => {
     rl.pause();
 
-    // 1. Move cursor to the beginning of the line and clear it
+    // Move cursor to the beginning of the line and clear it
     process.stdout.clearLine(0);
     process.stdout.cursorTo(0);
     
-    // 2. Print the actual message
+    // Print the actual message
     console.log(msg);
     rl.resume();
     if (currentUser) {
         rl.setPrompt(`${currentUser.username}@${currentRoom}> `);
     }
-    // 3. Redraw the prompt so the user can keep typing
+    // Redraw the prompt so the user can keep typing
     rl.prompt(true); 
 };
+
 const handleChoice = async (choice) => {
     switch (choice) {
         case '1':
@@ -156,7 +169,7 @@ const showPersonalChats = () => {
 
         let userId = input;
         if (!isNaN(input) && input > 0 && input <= availablePersonalChats.length) {
-            userId = availablePersonalChats[input - 1].id;
+            userId = availablePersonalChats[parseInt(input) - 1].id;
         }
         startPersonalChat(userId);
     });
@@ -263,6 +276,7 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
             currentChat = { id: chatId, type: chatType };
             currentRoom = `${chatType}:${chatId}`;
         } else {
+            // For general chat, we need to join the room properly
             socket.emit('join-room', currentRoom);
         }
         
@@ -334,23 +348,6 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     });
 };
 
-
-const showChatInterface = () => {
-    rl.setPrompt(`${currentUser.username}@${currentRoom}> `);
-    rl.prompt();
-   /*  rl.question('', (input) => {
-        if (input.startsWith('/')) {
-            handleCommand(input);
-        } else if (input.trim()) {
-            socket.emit('room-message', {
-                roomId: currentRoom,
-                message: input
-            });
-        }
-        rl.prompt();
-        //showChatInterface();
-    }); */
-};
 //Handles input globally once connected
 rl.on('line', async (input) => {
     if (!socket || !socket.connected) return;
@@ -365,21 +362,20 @@ rl.on('line', async (input) => {
                 message: input
             });
         } else {
+            // For general chat, we need to use room-message
             socket.emit('room-message', {
                 roomId: currentRoom,
                 message: input
             });
         }
     }
-    rl.prompt();
+    // Don't call rl.prompt() here as it's called in printMessage
 });
 
 const logout = () => {
-
     if (socket) {
         socket.disconnect();
     }
-
     token = null;
     currentUser = null;
     currentChat = { id: 'general', type: 'room' };
