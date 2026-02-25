@@ -38,8 +38,8 @@ class ChatDatabase
       this.db = this.client.db('chat_socket');
       console.log('Connected to Mongodb');
 
-      await this.db.collection('messages').createIndex({ timestamp: -1 });
-      await this.db.collection('users').createIndex({ name:1 }, { unique: true });
+      await this.db.collection('messages').createIndex({ chatId: 1, chatType: 1, createdAt: -1 });
+      await this.db.collection('messages').createIndex({ roomId: 1, createdAt: -1 });
     } catch (error){
       console.error('Mongodb connection error:', error);
       process.exit(1);

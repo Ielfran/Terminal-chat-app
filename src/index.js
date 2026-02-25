@@ -17,6 +17,7 @@ let currentChat = {
     id: 'general',
     type: 'room'
 };
+let inChat = false; // Flag to track if we're in a chat
 
 // Mock data for available chats
 const availablePersonalChats = [
@@ -32,6 +33,7 @@ const availableGroups = [
 ];
 
 const menu = () => {
+    inChat = false;
     console.log('\n=== Terminal Chat Client ===');
     console.log('1. Login');
     console.log('2. Register');
@@ -40,20 +42,24 @@ const menu = () => {
 };
 
 const printMessage = (msg) => {
-    rl.pause();
-
+    // Save current input
+    const currentInput = rl.line;
+    
     // Move cursor to the beginning of the line and clear it
-    process.stdout.clearLine(0);
-    process.stdout.cursorTo(0);
+    readline.cursorTo(process.stdout, 0);
+    readline.clearLine(process.stdout, 0);
     
     // Print the actual message
     console.log(msg);
-    rl.resume();
-    if (currentUser) {
+    
+    // Restore prompt and input
+    if (currentUser && inChat) {
         rl.setPrompt(`${currentUser.username}@${currentRoom}> `);
+        rl.prompt();
+        if (currentInput) {
+            rl.write(currentInput);
+        }
     }
-    // Redraw the prompt so the user can keep typing
-    rl.prompt(true); 
 };
 
 const handleChoice = async (choice) => {
@@ -120,10 +126,11 @@ const promptRegister = () => {
 };
 
 const showAuthenticatedMenu = () => {
+    inChat = false;
     console.log('\n=== Authenticated Menu ===');
     console.log('1. 💬 Start Personal Chat');
     console.log('2. 👥 Join Group Chat');
-    console.log('3. 🔌 Connect to General Chat (WebSocket)');
+    console.log('3. 🔌 Connect to General Chat');
     console.log('4. 🔑 Verify Token');
     console.log('5. 🚪 Logout');
     
@@ -196,6 +203,7 @@ const startPersonalChat = (userId) => {
             chatId: userId,
             chatType: 'personal'  
         });
+        enterChat();
     }
 };
 
@@ -243,7 +251,13 @@ const joinGroupChat = (groupId) => {
             chatId: groupId,
             chatType: 'group'
         });
+        enterChat();
     }
+};
+
+const enterChat = () => {
+    inChat = true;
+    rl.setPrompt(`${currentUser.username}@${currentRoom}> `);
 };
 
 const verifyToken = async () => {
@@ -266,7 +280,6 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     });
     
     socket.on('connect', () => {
-        console.log('✅ Connected to chat!');
         
         if (joinSpecific && chatId && chatType) {
             socket.emit('join-chat', {
@@ -279,78 +292,109 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
             // For general chat, we need to join the room properly
             socket.emit('join-room', currentRoom);
         }
-        
-        console.log('📝 Type your messages (type /help for commands)');
-        rl.setPrompt(`${currentUser.username}@${currentRoom}> `);
-        rl.prompt();
+    });
+
+    socket.on('message-history', (data) => {
+        const { chatId, chatType, messages } = data;
+
+        if (messages.length > 0) {
+            console.log('\n📜 Previous messages in this chat:');
+            console.log('-'.repeat(40));
+
+            messages.forEach(msg => {
+                const sender = msg.senderId === currentUser.id ? 'You' : msg.senderName;
+                const time = new Date(msg.createdAt).toLocaleTimeString();
+                console.log(`[${time}] ${sender}: ${msg.content}`);
+            });
+            
+            console.log('━'.repeat(40));
+            console.log('📝 New messages:\n');
+        } else {
+            console.log('No previous messages in this chat');
+        }
+        enterChat();
     });
 
     socket.on('online-users', (users) => {
-        console.clear();
-        console.log(`👥 Online (${users.length}): ${users.map(u => u.username).join(', ')}`);
-        console.log(`📍 Current: ${currentRoom}\n`);
-        rl.prompt();
+        if (inChat) {
+            console.clear();
+            console.log(`👥 Online (${users.length}): ${users.map(u => u.username).join(', ')}`);
+            console.log(`📍 Current: ${currentRoom}\n`);
+            rl.prompt();
+        }
     });
 
     socket.on('new-message', (data) => {
-        if (data.from !== currentUser.id) {
-            printMessage(`💬 [${data.chatType}] ${data.fromUsername}: ${data.message}`);
+        if (inChat && data.from !== currentUser.id) {
+            // FIXED: read 'content' instead of 'message'
+            printMessage(`💬 [${data.chatType}] ${data.fromUsername}: ${data.content}`);
         }
     });
 
     socket.on('room-message', (data) => {
-        if (data.from !== currentUser.id) {
-            printMessage(`💬 [#${data.roomId}] ${data.fromUsername}: ${data.message}`);
+        if (inChat && data.from !== currentUser.id) {
+            // FIXED: read 'content' instead of 'message'
+            printMessage(`💬 [#${data.roomId}] ${data.fromUsername}: ${data.content}`);
         }
     });
 
     socket.on('private-message', (data) => {
-        if (data.from !== currentUser.id) {
-            printMessage(`📨 [Private from ${data.fromUsername}]: ${data.message}`);
+        if (inChat && data.from !== currentUser.id) {
+            // FIXED: read 'content' instead of 'message'
+            printMessage(`📨 [Private from ${data.fromUsername}]: ${data.content}`);
         }
     });
 
     socket.on('user-joined', (data) => {
-        if (data.userId !== currentUser.id) {
+        if (inChat && data.userId !== currentUser.id) {
             printMessage(`🟢 ${data.username} joined the chat`);
         }
     });
 
     socket.on('user-left', (data) => {
-        if (data.userId !== currentUser.id) {
+        if (inChat && data.userId !== currentUser.id) {
             printMessage(`🔴 ${data.username} left the chat`);
         }
     });
 
     socket.on('joined-chat', (data) => {
-        printMessage(`\n✅ ${data.message}`);
+        if (inChat) {
+            printMessage(`\n✅ ${data.message}`);
+        }
     });
 
     socket.on('chat-users', (users) => {
-        if (users.length > 0) {
+        if (inChat && users.length > 0) {
             printMessage(`\n👥 Users in this chat: ${users.map(u => u.username).join(', ')}`);
         }
     });
 
     socket.on('user-typing', (data) => {
-        if (data.userId !== currentUser.id && data.isTyping) {
+        if (inChat && data.userId !== currentUser.id && data.isTyping) {
             printMessage(`✍️ ${data.username} is typing...`);
         }
     });
 
     socket.on('error', (data) => {
-        printMessage(`❌ Error: ${data.message}`);
+        if (inChat) {
+            printMessage(`❌ Error: ${data.message}`);
+        }
     });
 
     socket.on('disconnect', () => {
         console.log('\n❌ Disconnected from server');
-        menu();
+        if (inChat) {
+            inChat = false;
+            showAuthenticatedMenu();
+        } else {
+            menu();
+        }
     });
 };
 
-//Handles input globally once connected
+// Handles input globally once connected
 rl.on('line', async (input) => {
-    if (!socket || !socket.connected) return;
+    if (!socket || !socket.connected || !inChat) return;
 
     if (input.startsWith('/')) {
         handleCommand(input);
@@ -359,17 +403,19 @@ rl.on('line', async (input) => {
             socket.emit('send-message', {
                 chatId: currentChat.id,
                 chatType: currentChat.type,
-                message: input
+                content: input.trim()
             });
+            rl.prompt();
         } else {
-            // For general chat, we need to use room-message
+            // For general chat, use room-message
+            // FIXED: emit as 'content' instead of 'message'
             socket.emit('room-message', {
                 roomId: currentRoom,
-                message: input
+                content: input.trim()
             });
+            rl.prompt();
         }
     }
-    // Don't call rl.prompt() here as it's called in printMessage
 });
 
 const logout = () => {
@@ -380,8 +426,15 @@ const logout = () => {
     currentUser = null;
     currentChat = { id: 'general', type: 'room' };
     currentRoom = 'general';
+    inChat = false;
     console.log('✅ Logged out successfully!');
     menu();
+};
+
+const exitToMenu = () => {
+    console.log('\n🔙 Returning to main menu...');
+    inChat = false;
+    showAuthenticatedMenu();
 };
 
 const handleCommand = (command) => {
@@ -392,15 +445,19 @@ const handleCommand = (command) => {
         case '/help':
             console.log('\n📋 Available commands:');
             console.log('  /help        - Show this help');
+            console.log('  /exit        - Exit to main menu');
             console.log('  /rooms       - List available rooms');
             console.log('  /join [room] - Join a room');
             console.log('  /personal    - List personal chats');
             console.log('  /groups      - List group chats');
             console.log('  /users       - Show users in current chat');
             console.log('  /clear       - Clear screen');
-            console.log('  /back        - Return to main menu');
             console.log('  /logout      - Disconnect and logout');
             console.log('  /quit        - Exit application\n');
+            break;
+
+        case '/exit':
+            exitToMenu();
             break;
 
         case '/join':
@@ -414,11 +471,19 @@ const handleCommand = (command) => {
             break;
 
         case '/personal':
-            showPersonalChats();
+            if (inChat) {
+                console.log('⚠️ Use /exit first to leave current chat');
+            } else {
+                showPersonalChats();
+            }
             break;
 
         case '/groups':
-            showGroups();
+            if (inChat) {
+                console.log('⚠️ Use /exit first to leave current chat');
+            } else {
+                showGroups();
+            }
             break;
 
         case '/users':
@@ -434,13 +499,6 @@ const handleCommand = (command) => {
 
         case '/clear':
             console.clear();
-            break;
-
-        case '/back':
-            if (socket) {
-                socket.disconnect();
-            }
-            showAuthenticatedMenu();
             break;
 
         case '/logout':

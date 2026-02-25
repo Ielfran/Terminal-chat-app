@@ -1,268 +1,313 @@
+Great question! You want to implement chat history persistence for users. Currently, when a user reconnects with the same name, it creates a new session without loading their previous conversation history. Here's how to modify your code to implement this feature:
 
-import { Server } from 'socket.io';
-import authService from '../modules/auth/auth.service.js';
+## Key Changes Needed:
 
-class SocketServer
-{
-  constructor()
-  {
-    this.io = null;
-    this.connectedUsers = new Map();
-    this.activeRooms = new Map();
-  }
+1. **Modify `registerUser` method** to handle returning users differently
+2. **Add method to get user's chat history** (messages they sent/received)
+3. **Update connection flow** to load appropriate history
 
-  initialize(server)
-  {
-    this.io = new Server(server, {
-      cors: {
-        origin: '*',
-        methods: ['GET', 'POST']
-      }
-    });
+Here's the updated code:
 
-    this.io.use(async (socket, next) => {
-      try {
-        const token = socket.handshake.auth.token;
-        if (!token) {
-            return next(new Error('Authentication required'));
+### Updated `db.js` - Add new methods:
+
+```javascript
+// Add these methods to your ChatDatabase class in db.js
+
+async registerOrGetUser(name, clientId) {
+  try {
+    const users = this.db.collection('users');
+    
+    // Check if user exists
+    let user = await users.findOne({ name });
+    
+    if (user) {
+      // User exists - update their connection info
+      await users.updateOne(
+        { name },
+        { 
+          $set: { 
+            clientId, 
+            lastActive: new Date(),
+            isOnline: true 
+          } 
         }
-        const user = await authService.verifyToken(token);
-        socket.userId = user.id;
-        socket.username = user.username;
-        next();
-      } catch (err) {
-        next(new Error('Invalid token'));
-      }
-    });
-
-    this.io.on('connection', (socket) => {
-      this.handleConnection(socket);
-    });
-    console.log('WebSocket server initialized');
-    return this.io;
-  }
-
-
-  handleConnection(socket)
-  {
-    console.log(`User connected: ${socket.username} (${socket.userId})`);
-
-    this.connectedUsers.set(socket.userId, {
-      socketId: socket.id,
-      username: socket.username,
-      joinedAt: new Date()
-    });
-
-    socket.emit('online-users', this.getOnlineUsers());
-
-    this.broadcastOnlineUsers();
-
-    socket.on('join-chat', (data) => {
-      try{
-        const { chatId, chatType } = data;
-
-        const rooms = Array.from(socket.rooms);
-        rooms.forEach(room => {
-          if (room !== socket.id) {
-            socket.leave(room);
-          }
-        });
-
-        const roomName = `${chatType}:${chatId}`;
-        socket.join(roomName);
-
-        if (!this.activeRooms.has(roomName)) {
-          this.activeRooms.set(roomName, new Set());
-        }    
-
-        this.activeRooms.get(roomName).add(socket.userId);
-
-        socket.to(roomName).emit('user-joined', {
-          userId: socket.userId,
-          username: socket.username,
-          chatId,
-          chatType
-        });
-
-        socket.emit('joined-chat', {
-          chatId,
-          chatType,
-          message: `You joined ${chatType} chat: ${chatId}`
-        });
-
-        console.log(`${socket.username} joined ${chatType} chat: ${chatId}`);
-      } catch (err) {
-        socket.emit('error', { message: 'Failed to join chat:' + err.message });
-      }
-    });
-
-    socket.on('join-room', (roomId) => {
-      try{
-        socket.join(roomId);
-        console.log(`${socket.username} joined room: ${roomId}`);
-
-        const roomName = `room:${roomId}`;
-        if (!this.activeRooms.has(roomName)) {
-          this.activeRooms.set(roomName, new Set());
-        }
-
-        socket.to(roomId).emit('user-joined', {
-          userId: socket.userId,
-          username: socket.username,
-          roomId
-        });
-      } catch (err) {
-        socket.emit('error', { message: 'Failed to join room:' + err.message });
-      }
-    });
-
-    //send message handler - FIXED: Emit 'new-message' instead of 'room-message'
-    socket.on('send-message', (data) => {
-      try {
-        const { chatId, chatType , message } = data;
-        const roomName = `${chatType}:${chatId}`;
-
-        if (!this.activeRooms.has(roomName) || !this.activeRooms.get(roomName).has(socket.userId)) {  
-          socket.emit('error', { message: 'You are not part of this chat or chat room does not exist' });
-          return;
-        }
-
-        const messageData = {
-          id: Date.now().toString(),
-          from: socket.userId,
-          fromUsername: socket.username,
-          message,
-          timestamp: new Date(),
-          chatId,
-          chatType
-        };
-
-        // FIXED: Emit 'new-message' instead of 'room-message'
-        this.io.to(roomName).emit('new-message', messageData);
-      } catch (err) {
-        socket.emit('error', { message: 'Failed to send message:' + err.message });
-      }
-    });
-
-    socket.on('private-message', async (data) => {
-      try{
-        const { to, message } = data;
-        const recipient = this.connectedUsers.get(to);
-
-        if (recipient) {
-          this.io.to(recipient.socketId).emit('private-message', {
-            from: socket.userId,
-            fromUsername: socket.username,
-            message,
-            timestamp: new Date()
-          });
-        } else {
-          socket.emit('error', { message: 'User is offline' });
-        }
-      } catch (err) {
-        socket.emit('error', { message: 'Failed to send private message:' + err.message });
-      }
-    });
-
-    socket.on('room-message', async (data) => {
-      try{
-        const { roomId, message } = data;
-
-        if (!socket.rooms.has(roomId)) {
-          // Auto-join the room if not already joined
-          socket.join(roomId);
-          console.log(`${socket.username} auto-joined room: ${roomId}`);
-        }
-        this.io.to(roomId).emit('room-message', {
-          from: socket.userId,
-          fromUsername: socket.username,
-          message,
-          roomId,
-          timestamp: new Date()
-        });
-      } catch (err) {
-        socket.emit('error', {message: 'Failed to send room message:' + err.message });
-      }
-    });
-
-    // Add handler for get-chat-users
-    socket.on('get-chat-users', (data) => {
-      try {
-        const { chatId, chatType } = data;
-        const roomName = `${chatType}:${chatId}`;
-        
-        const usersInChat = this.activeRooms.get(roomName) || new Set();
-        const userList = Array.from(usersInChat).map(userId => ({
-          id: userId,
-          username: this.connectedUsers.get(userId)?.username
-        })).filter(u => u.username);
-
-        socket.emit('chat-users', userList);
-      } catch (err) {
-        socket.emit('error', { message: 'Failed to get chat users: ' + err.message });
-      }
-    });
-
-    socket.on('typing', (data) => {
-      try {
-        const { roomId, chatId, chatType, isTyping } = data;
-        if (roomId) {
-          socket.to(roomId).emit('user-typing', {
-            userId: socket.userId,
-            username: socket.username,
-            isTyping
-          });
-        } else if (chatId && chatType) {
-          const roomName = `${chatType}:${chatId}`;
-          socket.to(roomName).emit('user-typing', {
-            userId: socket.userId,
-            username: socket.username,
-            isTyping,
-            chatId,
-            chatType
-          });
-        }
-      } catch (err) {
-        socket.emit('error', { message: 'Failed to send typing status:' + err.message });
-      }
-    });
-
-    socket.on('disconnect', () => {
-      console.log(`User disconnected: ${socket.username}`);
-
-      this.activeRooms.forEach((users, roomName) => {
-        if (users.has(socket.userId)) {
-          users.delete(socket.userId);
-
-          if (users.size === 0) {
-            this.activeRooms.delete(roomName);
-          }
-
-          this.io.to(roomName).emit('user-left', {
-            userId: socket.userId,
-            username: socket.username,
-            roomName
-          });
-        }
+      );
+      
+      return { 
+        success: true, 
+        message: 'Welcome back!', 
+        isNewUser: false,
+        user 
+      };
+    } else {
+      // New user - create record
+      await users.insertOne({
+        name,
+        clientId,
+        joinedAt: new Date(),
+        lastActive: new Date(),
+        isOnline: true
       });
-      this.connectedUsers.delete(socket.userId);
-      this.broadcastOnlineUsers();
-    });
-  }
-
-  getOnlineUsers()
-  {
-    return Array.from(this.connectedUsers.entries()).map(([id, data]) => ({
-      id,
-      username: data.username
-    }));
-  }
-
-  broadcastOnlineUsers()
-  {
-    const users = this.getOnlineUsers();
-    this.io.emit('online-users', users);
+      
+      return { 
+        success: true, 
+        message: 'User registered successfully', 
+        isNewUser: true 
+      };
+    }
+  } catch (error) {
+    console.error('Error registering/getting user: ', error);
+    return { success: false, message: 'Database Error' };
   }
 }
 
-export default new SocketServer();
+async getUserChatHistory(name, limit = 50) {
+  try {
+    const messages = this.db.collection('messages');
+    
+    // Get messages where user is either sender or recipient
+    // For a group chat, we want all messages
+    // If you want only messages involving this user, uncomment the $or condition
+    
+    return await messages
+      .find({
+        // Uncomment below for user-specific history
+        // $or: [
+        //   { sender: name },
+        //   { recipients: name } // You'd need to add recipients field
+        // ]
+      })
+      .sort({ timestamp: -1 })
+      .limit(limit)
+      .toArray();
+      
+  } catch (error) {
+    console.error('Error fetching user chat history: ', error);
+    return [];
+  }
+}
+
+// Optional: Add method to get conversation between two users
+async getConversationBetweenUsers(user1, user2, limit = 50) {
+  try {
+    const messages = this.db.collection('messages');
+    
+    return await messages
+      .find({
+        $or: [
+          { sender: user1, recipient: user2 },
+          { sender: user2, recipient: user1 }
+        ]
+      })
+      .sort({ timestamp: -1 })
+      .limit(limit)
+      .toArray();
+      
+  } catch (error) {
+    console.error('Error fetching conversation: ', error);
+    return [];
+  }
+}
+```
+
+### Updated `server.js` - Modify connection handler:
+
+```javascript
+wss.on('connection', (ws) => {
+  const clientId = Date.now().toString() + Math.random().toString(36).slice(2,5);
+  let clientName = null;
+
+  console.log(`\nNew Client connecting .....(ID: ${clientId})`);
+
+  ws.send(JSON.stringify({
+    type: 'system',
+    message: 'Please enter your name:'
+  }));
+
+  ws.on('message', async (data) => {
+    try {
+      const message = data.toString();
+      
+      if (!clientName) {
+        const name = message.trim();
+        
+        // Use the new method that handles both new and returning users
+        const result = await db.registerOrGetUser(name, clientId);
+
+        if (result.success) {
+          clientName = name;
+          clients.set(clientId, { ws, name: clientName });
+
+          await db.updateUserStatus(clientId, true);
+          
+          // Get appropriate chat history
+          let chatHistory;
+          let welcomeMessage;
+          
+          if (result.isNewUser) {
+            // New user - show recent global messages
+            chatHistory = await db.getRecentMessages(20);
+            welcomeMessage = `Welcome ${clientName}! Here's the recent chat history:`;
+          } else {
+            // Returning user - show their personal chat history
+            chatHistory = await db.getUserChatHistory(clientName, 20);
+            welcomeMessage = `Welcome back ${clientName}! Here's your chat history:`;
+          }
+
+          // Send history to user
+          ws.send(JSON.stringify({
+            type: 'system',
+            message: welcomeMessage,
+            history: chatHistory.reverse()
+          }));
+
+          // Announce join (only if they weren't already online)
+          const existingClient = Array.from(clients.values()).find(c => c.name === clientName && c.ws !== ws);
+          if (!existingClient) {
+            const joinMessage = await db.saveMessage('System', `${clientName} joined the chat`, 'join');
+            broadcastToAll(JSON.stringify({
+              type: 'join',
+              sender: 'System',
+              message: `${clientName} joined the chat`,
+              timestamp: joinMessage.timestampStr
+            }), clientId);
+          }
+
+          await broadcastUserList();
+        } else {
+          ws.send(JSON.stringify({
+            type: 'error',
+            message: result.message + '. Please choose another name:'
+          }));
+        }
+        return;
+      }
+
+      // Handle regular messages (same as before)
+      if (message.trim()) {
+        const savedMessage = await db.saveMessage(clientName, message);
+        if (savedMessage) {
+          broadcastToAll(JSON.stringify({
+            type: 'chat',
+            sender: clientName,
+            message: message,
+            timestamp: savedMessage.timestampStr
+          }), clientId);
+
+          console.log(`\n[${savedMessage.timestampStr}] ${clientName}: ${message}`);
+        }
+      }
+    } catch (error) {
+      console.error('Error processing message: ', error);
+      ws.send(JSON.stringify({
+        type: 'error',
+        message: 'Server error processing your message'
+      }));
+    }
+  });
+
+  ws.on('close', async () => {
+    if (clientName) {
+      // Check if this is the last connection for this user
+      const userConnections = Array.from(clients.values()).filter(c => c.name === clientName && c.ws !== ws);
+      
+      if (userConnections.length === 0) {
+        console.log(`\n${clientName} disconnected (last connection)`);
+        await db.updateUserStatus(clientId, false);
+
+        const leaveMessage = await db.saveMessage('System', `${clientName} left the chat`, 'leave');
+        broadcastToAll(JSON.stringify({
+          type: 'leave',
+          sender: 'System',
+          message: `${clientName} left the chat`,
+          timestamp: leaveMessage.timestampStr
+        }));
+      } else {
+        console.log(`\n${clientName} disconnected (one of multiple connections)`);
+      }
+
+      clients.delete(clientId);
+      await broadcastUserList();
+    }
+  });
+
+  ws.on('error', (error) => {
+    console.error(`Websocket error for client ${clientId}:`, error);
+  });
+});
+```
+
+## Additional Features You Might Want:
+
+### 1. **Private Messages** - Modify message schema to include recipients:
+```javascript
+async saveMessage(senderName, message, type = 'chat', recipients = null) {
+  try {
+    const messages = this.db.collection('messages');
+    const messageDoc = {
+      sender: senderName,
+      message: message,
+      type: type,
+      recipients: recipients, // null for broadcast, array for private
+      timestamp: new Date(),
+      timestampStr: new Date().toLocaleTimeString()
+    };
+    await messages.insertOne(messageDoc);
+    return messageDoc;
+  } catch(error) {
+    console.error('Error saving message:', error);
+    return null;
+  }
+}
+```
+
+### 2. **Unread Messages Count**:
+```javascript
+async getUnreadCount(username) {
+  try {
+    return await this.db.collection('messages')
+      .countDocuments({
+        recipients: username,
+        read: false
+      });
+  } catch(error) {
+    console.error('Error counting unread messages:', error);
+    return 0;
+  }
+}
+```
+
+### 3. **Message Search**:
+```javascript
+async searchMessages(searchTerm, username = null) {
+  try {
+    const query = {
+      $text: { $search: searchTerm }
+    };
+    
+    if (username) {
+      query.$or = [
+        { sender: username },
+        { recipients: username }
+      ];
+    }
+    
+    return await this.db.collection('messages')
+      .find(query)
+      .sort({ timestamp: -1 })
+      .limit(50)
+      .toArray();
+  } catch(error) {
+    console.error('Error searching messages:', error);
+    return [];
+  }
+}
+```
+
+This implementation will:
+- Recognize returning users by their name
+- Load their previous chat history when they reconnect
+- Handle multiple simultaneous connections from the same user
+- Provide a personalized experience for each user
+
+The key concept is treating the name as a user identifier rather than just a session identifier, and loading the appropriate history based on whether it's a new or returning user.
