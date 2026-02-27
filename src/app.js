@@ -1,23 +1,19 @@
 import express from 'express';
 import * as authController from './modules/auth/auth.controller.js';
-
+import rateLimiter from './middleware/rate-limiter.js';
 const app = express();
 
-// Middleware
 app.use(express.json());
 
-// Request logging middleware
 app.use((req, res, next) => {
     console.log(`${new Date().toISOString()} - ${req.method} ${req.path}`);
     next();
 });
 
-// Auth Routes
-app.post('/register', authController.register);
-app.post('/login', authController.login);
-app.post('/verify', authController.verify);
+app.post('/register', rateLimiter.httpLimiter('register_ip'), authController.register);
+app.post('/login', rateLimiter.httpLimiter('login_ip'),authController.login);
+app.post('/verify', rateLimiter.httpLimiter('api'),authController.verify);
 
-// Health check
 app.get('/health', (req, res) => {
     res.json({ 
         status: 'ok', 
@@ -26,12 +22,10 @@ app.get('/health', (req, res) => {
     });
 });
 
-// 404 handler
 app.use((req, res) => {
     res.status(404).json({ error: 'Route not found' });
 });
 
-// Error handler
 app.use((err, req, res, next) => {
     console.error('Server error:', err);
     res.status(500).json({ error: 'Internal server error' });

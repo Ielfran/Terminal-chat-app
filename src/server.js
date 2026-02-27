@@ -2,9 +2,11 @@ import http from 'http';
 import app from './app.js';
 import db from './config/db.js';
 import socketServer from './config/socket.js';
+import rateLimiter from './middleware/rate-limiter.js';
 
 const PORT = process.env.PORT || 3000;
 let server;
+
 async function startServer() {
     try {
         console.log('🚀 Starting server...');
@@ -14,14 +16,15 @@ async function startServer() {
         
         server = http.createServer(app);
         
-        socketServer.initialize(server);
-        console.log('Websocket server initialized successfully');
-        // Then start the server
+        socketServer.initialize(server, rateLimiter);
+        console.log('Websocket server initialized with rate limiting successfully');
+        
         server.listen(PORT, () => {
             console.log(`✅ Server running on port ${PORT}`);
             console.log(`📝 Environment: ${process.env.NODE_ENV || 'development'}`);
             console.log(`🔗 Local: http://localhost:${PORT}`);
             console.log(`WebSocket: ws://localhost:${PORT}`);
+            console.log(`Rate limiting: ${process.env.NODE_ENV === 'development' ? 'Development mode (localhost bypass)' : 'Enabled'}`);
         });
 
         server.on('error', (error) => {
@@ -40,7 +43,6 @@ startServer();
 process.on('SIGINT', async () => {
     console.log('\n🛑 Shutting down gracefully...');
     try {
-
         if (server) {
             server.close(() => {
                 console.log('HTTP server closed');

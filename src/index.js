@@ -183,7 +183,14 @@ const showPersonalChats = () => {
 };
 
 const startPersonalChat = (userId) => {
-    const user = availablePersonalChats.find(u => u.id === userId) || { name: userId };
+    // Check if user exists in available chats
+    const user = availablePersonalChats.find(u => u.id === userId);
+    
+    if (!user) {
+        console.log(`\n❌ User with ID "${userId}" not found. Please select from the list.`);
+        showPersonalChats(); // Show the menu again
+        return;
+    }
 
     currentChat = {
         id: userId,
@@ -331,6 +338,23 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
         }
     });
 
+    socket.on('rate-limit-status', (status) => {
+      console.log('\n📊 Your Rate Limit Status:');
+      console.log(`Messages: ${status.messages.remaining}/${status.messages.total} remaining`);
+      if (status.messages.resetIn > 0) {
+        console.log(`Messages reset in: ${status.messages.resetIn}s`);
+      }
+      console.log(`Joins: ${status.joins.remaining}/${status.joins.total} remaining`);
+      if (status.penalized) {
+        console.log('⚠️ Your account is temporarily restricted due to rate limit violations');
+      }
+      console.log('');
+    });
+    
+    socket.on('rate-limit-info', (info) => {
+        console.log(`\n${info.message}`);
+    });
+
     socket.on('room-message', (data) => {
         if (inChat && data.from !== currentUser.id) {
             // FIXED: read 'content' instead of 'message'
@@ -376,10 +400,15 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     });
 
     socket.on('error', (data) => {
-        if (inChat) {
-            printMessage(`❌ Error: ${data.message}`);
+    if (data.code === 'RATE_LIMITED') {
+        printMessage(`⏱️ ${data.message}`);
+        if (data.retryAfter) {
+            printMessage(`Please wait ${data.retryAfter} seconds before trying again.`);
         }
-    });
+    } else if (inChat) {
+        printMessage(`❌ Error: ${data.message}`);
+    }
+});
 
     socket.on('disconnect', () => {
         console.log('\n❌ Disconnected from server');
@@ -499,6 +528,18 @@ const handleCommand = (command) => {
 
         case '/clear':
             console.clear();
+            break;
+
+        case '/limits':
+            console.log('\n⏱️ Rate Limits:');
+            console.log('  • Messages: 60 per minute');
+            console.log('  • Chat joins: 10 per minute');
+            console.log('  • Events: 120 per minute');
+            console.log('  • Login attempts: 5 per 15 minutes');
+            console.log('  • Registration: 3 per hour\n');
+            if (socket && socket.connected) {
+              socket.emit('get-rate-limit-status');
+            }
             break;
 
         case '/logout':

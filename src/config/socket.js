@@ -1,7 +1,7 @@
 import { Server } from 'socket.io';
 import authService from '../modules/auth/auth.service.js';
 import messageRepository from '../modules/message/message.repository.js';
-
+import rateLimiter from '../middleware/rate-limiter.js';
 class SocketServer
 {
   constructor()
@@ -13,6 +13,7 @@ class SocketServer
 
   initialize(server)
   {
+    this.rateLimiter = rateLimiter;
     this.io = new Server(server, {
       cors: {
         origin: '*',
@@ -42,6 +43,14 @@ class SocketServer
     return this.io;
   }
 
+  async checkRateLimit(socket, event, limitKey)
+  {
+    const allowed = await this.rateLimiter.checkSocketLimiter(socket, event, limitKey);
+    if (!allowed) {
+      console.log(`Rate limit exceeded: ${socket.username} - ${event}`);
+    }
+    return allowed;
+  }
 
   handleConnection(socket)
   {
@@ -50,14 +59,21 @@ class SocketServer
     this.connectedUsers.set(socket.userId, {
       socketId: socket.id,
       username: socket.username,
-      joinedAt: new Date()
+      joinedAt: new Date(),
+      ip: socket.handshake.address
     });
 
     socket.emit('online-users', this.getOnlineUsers());
 
+    this.sendRateLimitStatus(socket);
     this.broadcastOnlineUsers();
 
     socket.on('join-chat', async ({ chatId, chatType }) => {
+
+      if (!await this.checkRateLimit(socket, 'join-chat', 'socket_joins')) {
+        return;
+      }
+
       try {
         const roomName = `${chatType}:${chatId}`;
 
@@ -98,6 +114,11 @@ class SocketServer
 
 
     socket.on('join-room', async (roomId) => {
+
+      if (!await this.checkRateLimit(socket, 'join-room', 'socket_joins')) {
+        return;
+      }
+
       try{
         socket.join(roomId);
         console.log(`${socket.username} joined room: ${roomId}`);
@@ -126,6 +147,11 @@ class SocketServer
     });
 
     socket.on('send-message', async ({ chatId, chatType, content }) => {
+
+      if (!await this.checkRateLimit(socket, 'send-message', 'socket_messages')) {
+        return;
+      }
+
       try {
         const roomName = `${chatType}:${chatId}`;
 
@@ -162,6 +188,11 @@ class SocketServer
 
 
     socket.on('private-message', async (data) => {
+
+      if (!await this.checkRateLimit(socket, 'private-message', 'socket_messages')) {
+        return;
+      }
+
       try{
         // FIXED: destructure 'content' instead of 'message'
         const { to, content } = data;
@@ -194,6 +225,11 @@ class SocketServer
     });
 
     socket.on('room-message', async (data) => {
+
+      if (!await this.checkRateLimit(socket, 'room-message', 'socket_messages')) {
+        return;
+      }
+
       try{
         // FIXED: destructure 'content' instead of 'message'
         const { roomId, content } = data;
@@ -225,8 +261,21 @@ class SocketServer
       }
     });
 
+    socket.on('get-rate-limit-status', async () => {
+      const status = await this.rateLimiter.getUserStatus(
+        socket.userId,
+        socket.handshake.address
+      );
+      socket.emit('rate-limit-status', status);
+    });
+
     // Add handler for get-chat-users
-    socket.on('get-chat-users', (data) => {
+    socket.on('get-chat-users',async (data) => {
+
+      if (!await this.checkRateLimit(socket, 'get-chat-users', 'socket_events')) {
+        return;
+      }
+
       try {
         const { chatId, chatType } = data;
         const roomName = `${chatType}:${chatId}`;
@@ -261,6 +310,11 @@ class SocketServer
 
 
     socket.on('typing', (data) => {
+
+      if (!this.checkRateLimit(socket, 'typing', 'socket_events')) {
+        return;
+      }
+
       try {
         const { roomId, chatId, chatType, isTyping } = data;
         if (roomId) {
@@ -358,6 +412,24 @@ class SocketServer
 
       this.connectedUsers.delete(socket.userId);
       this.broadcastOnlineUsers();
+    });
+  }
+
+  async sendRateLimitStatus(socket)
+  {
+    const status = await this.rateLimiter.getUserStatus(
+      socket.userId,
+      socket.handshake.address
+    );
+
+    socket.emit('rate-limit-info', {
+      limits: {
+        messages: '60 per minute',
+        joins: '10 per minute',
+        events: '120 per minute'
+      },
+      current: status,
+      message: 'Rate limiting is active. Use /limits to check your status.'
     });
   }
 
