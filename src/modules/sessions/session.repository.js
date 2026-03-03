@@ -1,0 +1,227 @@
+// src/modules/sessions/session.repository.js
+import db from '../../config/db.js'; // Make sure path is correct
+import { ObjectId } from 'mongodb';
+
+class SessionRepository
+{
+  constructor()
+  {
+    this.collection = () => {
+      // Log the current db state for debugging
+      console.log('🔍 Accessing database. Current state:', {
+        hasDb: !!db,
+        hasDbProperty: !!db?.db,
+        isConnected: db?.isConnected?.() || false
+      });
+
+      if (!db.db) {
+        console.error('❌ Database not connected. Full db object:', db);
+        throw new Error('Database not connected');
+      }
+      return db.db.collection('sessions');
+    };
+  }
+
+  async create(sessionData)
+  {
+    try {
+      console.log('📝 Creating session in database...');
+      const result = await this.collection().insertOne({
+        ...sessionData,
+        createdAt: new Date(),
+        lastActive: new Date(),
+        isActive: true,
+        isValid: true
+      });
+
+      console.log('✅ Session created with ID:', result.insertedId);
+      return {
+        _id: result.insertedId,
+        ...sessionData
+      };
+    } catch (error) {
+      console.error('❌ Error creating session:', error);
+      throw new Error('Failed to create session');
+    }
+  }
+  
+  async findByAccessToken(accessToken)
+  {
+    try {
+      return await this.collection().findOne({
+        accessToken,
+        isActive: true,
+        expiresAt: { $gt: new Date() }
+      });
+    } catch (error) {
+      console.error('Error finding session by token: ', error);
+      return null;
+    }
+  }
+
+  async findByRefreshToken(refreshToken)
+  {
+    try {
+      return await this.collection().findOne({
+        refreshToken,
+        isActive: true,
+      });
+    } catch (error) {
+      console.error('Error finding session by refresh token: ', error);
+      return null;
+    }
+  }
+
+  async findActiveByUser(userId)
+  {
+    try {
+      return await this.collection()
+        .find({
+          userId: new ObjectId(userId),
+          isActive: true,
+          expiresAt: { $gt: new Date() }
+        })
+        .sort({ lastActive: -1 })
+        .toArray();
+    } catch (error) {
+      console.error('Error finding user sessions: ', error);
+      return [];
+    }
+  }
+
+  async countActiveByUser(userId)
+  {
+    try {
+      const count = await this.collection().countDocuments({
+        userId: new ObjectId(userId),
+        isActive: true,
+        expiresAt: { $gt: new Date() }
+      });
+      console.log(`📊 Active sessions for user ${userId}: ${count}`);
+      return count;
+    } catch (error) {
+      console.error('Error counting user sessions:', error);
+      return 0;
+    }
+  }
+
+  async updateActivity(sessionId)
+  {
+    try {
+      return await this.collection().updateOne(
+        { sessionId },
+        {
+          $set: {
+            lastActive: new Date()
+          }
+        }
+      );
+    } catch (error) {
+      console.error('Error updating session activity:', error);
+      return false;
+    }
+  }
+
+  async deactivate(sessionId)
+  {
+    try {
+      await this.collection().updateOne(
+        {sessionId},
+        {
+          $set: {
+            isActive: false,
+            isValid: false
+          }
+        }
+      );
+      return true;
+    } catch (error) {
+      console.error('Error deactivating session:', error);
+      return false;
+    }
+  }
+
+  async deactivateAllByUser(userId, excludeSessionId = null)
+  {
+    try {
+      const query = {
+        userId: new ObjectId(userId),
+        isActive: true
+      };
+
+      if (excludeSessionId) {
+        query.sessionId = { $ne: excludeSessionId };
+      }
+
+      const result = await this.collection().updateMany(
+        query,
+        {
+          $set: {
+            isActive: false,
+            isValid: false
+          }
+        }
+      );
+      return result.modifiedCount;
+    } catch (error) {
+      console.error('Error deactivating user sessions:', error);
+      return 0;
+    }
+  }
+
+  async updateTokens(sessionId, newAccessToken, newRefreshToken)
+  {
+    try {
+      await this.collection().updateOne(
+        {sessionId},
+        {
+          $set: {
+            accessToken: newAccessToken,
+            refreshToken: newRefreshToken,
+            lastActive: new Date()
+          }
+        }
+      );
+      return true;
+    } catch (error) {
+      console.error('Error updating session tokens:', error);
+      return false;
+    }
+  }
+
+  async deleteExpired()
+  {
+    try {
+      const result = await this.collection().deleteMany({
+        expiresAt: { $lt: new Date() }
+      });
+      return result.deletedCount;
+    } catch (error) {
+      console.error('Error deleting expired sessions:', error);
+      return 0;
+    }
+  }
+
+  async findById(sessionId)
+  {
+    try {
+      return await this.collection().findOne({sessionId});
+    } catch (error) {
+      console.error('Error finding sessions by ID:', error);
+      return null;
+    }
+  }
+
+  async isConnected()
+  {
+    try {
+      await this.ensureConnection();
+      await this.collection().stats();
+      return true;
+    } catch (error) {
+      return false;
+    }
+  }
+}
+
+export default new SessionRepository();

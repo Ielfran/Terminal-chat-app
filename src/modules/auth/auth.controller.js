@@ -1,3 +1,4 @@
+// src/modules/auth/auth.controller.js
 import authService from './auth.service.js';
 
 export const register = async (req, res) => {
@@ -5,19 +6,41 @@ export const register = async (req, res) => {
     const { username, password } = req.body;
 
     if (!username || !password) {
+      console.log('❌ Missing username or password');
       return res.status(400).json({
         error: 'Username and password are required'
       });
     }
 
-    const user = await authService.register(username, password);
+    // Trim username
+    const trimmedUsername = username.trim();
+    
+    if (trimmedUsername.length < 3) {
+      return res.status(400).json({
+        error: 'Username must be at least 3 characters'
+      });
+    }
+
+    if (password.length < 6) {
+      return res.status(400).json({
+        error: 'Password must be at least 6 characters'
+      });
+    }
+
+    console.log(`📝 Registering user: ${trimmedUsername}`);
+    const user = await authService.register(trimmedUsername, password);
+    console.log(`✅ User registered: ${trimmedUsername}`);
 
     res.status(201).json({
       message: 'User created successfully',
       user
     });
   } catch (err) {
-    res.status(400).json({ error: err.message });
+    console.error('❌ Registration error:', err.message);
+    // Send the actual error message
+    res.status(400).json({ 
+      error: err.message || 'Registration failed' 
+    });
   }
 };
 
@@ -31,25 +54,43 @@ export const login = async (req, res) => {
       });
     }
 
-    const result = await authService.login(username, password);
+    const trimmedUsername = username.trim();
+    console.log(`🔐 Login attempt for user: ${trimmedUsername}`);
+    
+    const result = await authService.login(trimmedUsername, password, req);
 
+    // Set refresh token as HTTP-only cookie
+    if (result.refreshToken) {
+      res.cookie('refreshToken', result.refreshToken, {
+        httpOnly: true,
+        secure: process.env.NODE_ENV === 'production',
+        sameSite: 'strict',
+        maxAge: 7 * 24 * 60 * 60 * 1000 // 7 days
+      });
+    }
+
+    // Don't send refresh token in body if using cookie
+    const { refreshToken, ...responseData } = result;
+
+    console.log(`✅ Login successful for user: ${trimmedUsername}`);
     res.json({
       message: 'Login successful',
-      ...result
+      ...responseData
     });
   } catch (err) {
-    res.status(401).json({ error: err.message });
+    console.error('❌ Login error:', err.message);
+    res.status(401).json({ 
+      error: err.message || 'Login failed' 
+    });
   }
 };
-
-
 
 export const verify = async (req, res) => {
   try {
     const token = req.headers.authorization?.split(' ')[1];
 
     if (!token) {
-      return res.status(401).json({ error: 'No token provided '});
+      return res.status(401).json({ error: 'No token provided' });
     }
 
     const decoded = await authService.verifyToken(token);
@@ -59,6 +100,150 @@ export const verify = async (req, res) => {
       user: decoded
     });
   } catch (err) {
+    console.error('❌ Verify error:', err.message);
+    res.status(401).json({ 
+      error: err.message || 'Invalid token' 
+    });
+  }
+};
+
+// NEW ENDPOINT: Refresh access token
+export const refresh = async (req, res) => {
+  try {
+    // Get refresh token from body or cookie
+    const refreshToken = req.body.refreshToken || req.cookies?.refreshToken;
+
+    if (!refreshToken) {
+      return res.status(401).json({ error: 'No refresh token provided' });
+    }
+
+    const result = await authService.refreshToken(refreshToken);
+
+    // Update cookie if using
+    if (result.refreshToken) {
+      res.cookie('refreshToken', result.refreshToken, {
+        httpOnly: true,
+        secure: process.env.NODE_ENV === 'production',
+        sameSite: 'strict',
+        maxAge: 7 * 24 * 60 * 60 * 1000
+      });
+    }
+
+    res.json({
+      message: 'Token refreshed successfully',
+      accessToken: result.accessToken,
+      expiresAt: result.expiresAt
+    });
+  } catch (err) {
     res.status(401).json({ error: err.message });
+  }
+};
+
+// NEW ENDPOINT: Logout current device
+export const logout = async (req, res) => {
+  try {
+    // Get session ID from the request (set by requireAuth middleware)
+    const sessionId = req.session?.sessionId;
+
+    if (sessionId) {
+      await authService.logout(sessionId);
+    }
+
+    // Clear refresh token cookie
+    res.clearCookie('refreshToken');
+
+    res.json({
+      message: 'Logged out successfully'
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+// NEW ENDPOINT: Logout from all devices
+export const logoutAll = async (req, res) => {
+  try {
+    const userId = req.user?.id;
+    const currentSessionId = req.session?.sessionId;
+
+    if (!userId) {
+      return res.status(401).json({ error: 'Not authenticated' });
+    }
+
+    const count = await authService.logoutAll(userId, currentSessionId);
+
+    // Clear refresh token cookie
+    res.clearCookie('refreshToken');
+
+    res.json({
+      message: `Logged out from ${count} other devices`,
+      data: { terminatedCount: count }
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+// NEW ENDPOINT: Get all active sessions for the user
+export const getSessions = async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const currentSessionId = req.session.sessionId;
+
+    const sessions = await authService.getUserSessions(userId, currentSessionId);
+
+    res.json({
+      success: true,
+      data: {
+        sessions,
+        total: sessions.length,
+        currentSession: currentSessionId
+      }
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+// NEW ENDPOINT: Get current session details
+export const getCurrentSession = async (req, res) => {
+  try {
+    res.json({
+      success: true,
+      data: {
+        sessionId: req.session.sessionId,
+        userId: req.user.id,
+        deviceInfo: req.session.deviceInfo,
+        lastActive: req.session.lastActive,
+        expiresAt: req.session.expiresAt
+      }
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+// NEW ENDPOINT: Terminate a specific session
+export const terminateSession = async (req, res) => {
+  try {
+    const { sessionId } = req.params;
+    const userId = req.user.id;
+    const currentSessionId = req.session.sessionId;
+
+    // Prevent terminating current session
+    if (sessionId === currentSessionId) {
+      return res.status(400).json({ 
+        error: 'Cannot terminate current session. Use logout instead.' 
+      });
+    }
+
+    await authService.terminateSession(sessionId, userId);
+
+    res.json({
+      success: true,
+      message: 'Session terminated successfully'
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
 };

@@ -1,8 +1,11 @@
+// src/server.js
 import http from 'http';
 import app from './app.js';
 import db from './config/db.js';
 import socketServer from './config/socket.js';
 import rateLimiter from './middleware/rate-limiter.js';
+import sessionCleanupJob from './jobs/sessionCleanup.job.js';
+import cookieParser from 'cookie-parser';
 
 const PORT = process.env.PORT || 3000;
 let server;
@@ -11,21 +14,43 @@ async function startServer() {
     try {
         console.log('🚀 Starting server...');
         
-        await db.connect();
-        console.log('📊 Database connected successfully');
+        // Add cookie parser
+        app.use(cookieParser());
         
+        // Connect to database and wait for it to complete
+        console.log('📊 Attempting database connection...');
+        await db.connect();
+        
+        // Verify connection
+        if (!db.isConnected()) {
+          throw new Error('Database connection verification failed');
+        }
+        
+        console.log('📊 Database connection verified');
+        console.log('📊 Connection status:', db.getStatus());
+        
+        // Create HTTP server
         server = http.createServer(app);
         
+        // Initialize WebSocket
         socketServer.initialize(server, rateLimiter);
-        console.log('Websocket server initialized with rate limiting successfully');
+        console.log('✅ WebSocket server initialized with rate limiting');
         
+        // Start HTTP server
         server.listen(PORT, () => {
             console.log(`✅ Server running on port ${PORT}`);
             console.log(`📝 Environment: ${process.env.NODE_ENV || 'development'}`);
             console.log(`🔗 Local: http://localhost:${PORT}`);
             console.log(`WebSocket: ws://localhost:${PORT}`);
-            console.log(`Rate limiting: ${process.env.NODE_ENV === 'development' ? 'Development mode (localhost bypass)' : 'Enabled'}`);
+            console.log(`Rate limiting: Enabled`);
+            console.log(`Session management: Active (${process.env.MAX_CONCURRENT_SESSIONS || 5} concurrent sessions max)`);
+            console.log(`📊 Database status: Connected`);
         });
+
+        // Start session cleanup job AFTER database is confirmed connected
+        console.log('🧹 Starting session cleanup job...');
+        sessionCleanupJob.start();
+        console.log('✅ Session cleanup job started');
 
         server.on('error', (error) => {
             console.error('❌ Server error:', error);
@@ -43,16 +68,19 @@ startServer();
 process.on('SIGINT', async () => {
     console.log('\n🛑 Shutting down gracefully...');
     try {
+        sessionCleanupJob.stop();
+        
         if (server) {
             server.close(() => {
-                console.log('HTTP server closed');
+                console.log('✅ HTTP server closed');
             });
         }
+        
         await db.close();
         console.log('👋 Goodbye!');
         process.exit(0);
     } catch (err) {
-        console.error('Error during shutdown:', err);
+        console.error('❌ Error during shutdown:', err);
         process.exit(1);
     }
 });
@@ -60,18 +88,31 @@ process.on('SIGINT', async () => {
 process.on('SIGTERM', async () => {
     console.log('\n🛑 Received SIGTERM, shutting down...');
     try {
+        sessionCleanupJob.stop();
+        
         if (server) {
             server.close();
         }
+        
         await db.close();
         process.exit(0);
     } catch (err) {
-        console.error('Error during shutdown:', err);
+        console.error('❌ Error during shutdown:', err);
         process.exit(1);
     }
 });
 
+process.on('uncaughtException', (err) => {
+    console.error('❌ Uncaught Exception:', err);
+    sessionCleanupJob.stop();
+    process.exit(1);
+});
 
+process.on('unhandledRejection', (err) => {
+    console.error('❌ Unhandled Rejection:', err);
+    sessionCleanupJob.stop();
+    process.exit(1);
+});
 
 /*const WebSocket = require('ws');
 const readline = require('readline');
