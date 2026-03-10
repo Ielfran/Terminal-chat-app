@@ -8,8 +8,13 @@ const rl = readline.createInterface({
   terminal: true
 });
 
+// At the top of your index.js, update the variable declarations:
+
 const BASE_URL = 'http://localhost:3000';
-let token = null;
+let token = null;              // Legacy token (24h) - for backward compatibility
+let accessToken = null;        // New access token (15m) - for API calls
+let refreshToken = null;       // Refresh token (7d) - for getting new access tokens
+let sessionId = null;          // Current session ID
 let currentUser = null;
 let socket = null;
 let currentRoom = 'general';
@@ -89,12 +94,17 @@ const promptLogin = () => {
                     password 
                 });
                 
-                token = response.data.token;
+                // Store BOTH tokens
+                token = response.data.token;              // Legacy token (for backward compatibility)
+                accessToken = response.data.accessToken;  // New short-lived token
+                refreshToken = response.data.refreshToken; // For refreshing
+                sessionId = response.data.sessionId;
+                
                 currentUser = response.data.user;
                 
                 console.log('\n✅ Login successful!');
                 console.log(`Welcome, ${currentUser.username}!`);
-                console.log('Token:', token.substring(0, 20) + '...');
+                console.log('Access Token:', accessToken.substring(0, 20) + '...');
                 
                 showAuthenticatedMenu();
             } catch (err) {
@@ -269,13 +279,42 @@ const enterChat = () => {
 
 const verifyToken = async () => {
     try {
+        // Try with accessToken first, fall back to legacy token
+        const tokenToVerify = accessToken || token;
+        
         const response = await axios.post(`${BASE_URL}/verify`, {}, {
-            headers: { Authorization: `Bearer ${token}` }
+            headers: { Authorization: `Bearer ${tokenToVerify}` }
         });
         console.log('✅ Token is valid!');
         console.log('User:', response.data.user);
+        
+        // If legacy token was used and it worked, we're good
+        // If access token was used, it's also good
     } catch (err) {
         console.log('❌ Token is invalid or expired');
+        
+        // Try to refresh if we have refresh token
+        if (refreshToken) {
+            console.log('🔄 Attempting to refresh token...');
+            await refreshAccessToken();
+        }
+    }
+};
+
+const refreshAccessToken = async () => {
+    try {
+        const response = await axios.post(`${BASE_URL}/refresh`, {
+            refreshToken: refreshToken
+        });
+        
+        accessToken = response.data.accessToken;
+        refreshToken = response.data.refreshToken; // New refresh token (if rotated)
+        
+        console.log('✅ Token refreshed successfully!');
+        return true;
+    } catch (err) {
+        console.log('❌ Failed to refresh token:', err.response?.data?.error || err.message);
+        return false;
     }
 };
 
@@ -283,7 +322,7 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     console.log('Connecting to chat server...');
 
     socket = io('http://localhost:3000', {
-        auth: { token }
+        auth: { token: accessToken }
     });
     
     socket.on('connect', () => {
@@ -447,17 +486,38 @@ rl.on('line', async (input) => {
     }
 });
 
-const logout = () => {
-    if (socket) {
-        socket.disconnect();
+const logout = async () => {
+    console.log('🚪 Logging out...');
+    
+    try {
+        // Use accessToken for authentication
+        if (accessToken) {
+            await axios.post(`${BASE_URL}/logout`, {}, {
+                headers: { Authorization: `Bearer ${accessToken}` }
+            });
+            console.log('✅ Server session terminated');
+        }
+    } catch (err) {
+        console.log('⚠️ Error during server logout:', err.response?.data?.error || err.message);
+    } finally {
+        // Disconnect WebSocket
+        if (socket) {
+            socket.disconnect();
+        }
+        
+        // Clear ALL tokens
+        token = null;
+        accessToken = null;
+        refreshToken = null;
+        sessionId = null;
+        currentUser = null;
+        currentChat = { id: 'general', type: 'room' };
+        currentRoom = 'general';
+        inChat = false;
+        
+        console.log('✅ Logged out successfully!');
+        menu();
     }
-    token = null;
-    currentUser = null;
-    currentChat = { id: 'general', type: 'room' };
-    currentRoom = 'general';
-    inChat = false;
-    console.log('✅ Logged out successfully!');
-    menu();
 };
 
 const exitToMenu = () => {

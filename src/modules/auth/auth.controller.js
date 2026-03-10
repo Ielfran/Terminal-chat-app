@@ -1,4 +1,3 @@
-// src/modules/auth/auth.controller.js
 import authService from './auth.service.js';
 
 export const register = async (req, res) => {
@@ -143,8 +142,8 @@ export const refresh = async (req, res) => {
 export const logout = async (req, res) => {
   try {
     // Get session ID from the request (set by requireAuth middleware)
-    const sessionId = req.session?.sessionId;
-
+    const sessionId = req.session.sessionId;
+    
     if (sessionId) {
       await authService.logout(sessionId);
     }
