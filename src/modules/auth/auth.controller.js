@@ -1,3 +1,4 @@
+// src/modules/auth/auth.controller.js
 import authService from './auth.service.js';
 
 export const register = async (req, res) => {
@@ -36,7 +37,6 @@ export const register = async (req, res) => {
     });
   } catch (err) {
     console.error('❌ Registration error:', err.message);
-    // Send the actual error message
     res.status(400).json({ 
       error: err.message || 'Registration failed' 
     });
@@ -106,7 +106,6 @@ export const verify = async (req, res) => {
   }
 };
 
-// NEW ENDPOINT: Refresh access token
 export const refresh = async (req, res) => {
   try {
     // Get refresh token from body or cookie
@@ -138,7 +137,6 @@ export const refresh = async (req, res) => {
   }
 };
 
-// NEW ENDPOINT: Logout current device
 export const logout = async (req, res) => {
   try {
     // Get session ID from the request (set by requireAuth middleware)
@@ -159,7 +157,6 @@ export const logout = async (req, res) => {
   }
 };
 
-// NEW ENDPOINT: Logout from all devices
 export const logoutAll = async (req, res) => {
   try {
     const userId = req.user?.id;
@@ -183,28 +180,25 @@ export const logoutAll = async (req, res) => {
   }
 };
 
-// NEW ENDPOINT: Get all active sessions for the user
+// UPDATED: Get all active sessions with details
 export const getSessions = async (req, res) => {
   try {
     const userId = req.user.id;
     const currentSessionId = req.session.sessionId;
 
-    const sessions = await authService.getUserSessions(userId, currentSessionId);
+    // Use the new detailed method
+    const sessionsData = await authService.getUserSessionsWithDetails(userId, currentSessionId);
 
     res.json({
       success: true,
-      data: {
-        sessions,
-        total: sessions.length,
-        currentSession: currentSessionId
-      }
+      data: sessionsData
     });
   } catch (err) {
+    console.error('❌ Error in getSessions:', err);
     res.status(500).json({ error: err.message });
   }
 };
 
-// NEW ENDPOINT: Get current session details
 export const getCurrentSession = async (req, res) => {
   try {
     res.json({
@@ -222,7 +216,6 @@ export const getCurrentSession = async (req, res) => {
   }
 };
 
-// NEW ENDPOINT: Terminate a specific session
 export const terminateSession = async (req, res) => {
   try {
     const { sessionId } = req.params;

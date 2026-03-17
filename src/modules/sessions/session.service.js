@@ -1,6 +1,9 @@
 // src/modules/sessions/session.service.js
 import sessionRepository from './session.repository.js';
+import userRepository from '../user/user.repository.js'; // ADD THIS IMPORT
 import tokenUtils from '../../utils/token.utils.js';
+import geoUtils from '../../utils/geo.utils.js';
+import fingerprintUtils from '../../utils/fingerprint.utils.js';
 import deviceUtils from '../../utils/device.utils.js';
 import authConfig from '../../config/auth.config.js';
 import { ObjectId } from 'mongodb';
@@ -21,19 +24,62 @@ class SessionService {
         throw new Error(`Maximum ${maxConcurrent} concurrent sessions allowed`);
       }
 
+      // Get IP address FIRST (needed for location and fingerprint)
+      const ipAddress = deviceUtils.getClientIp(req);
+      
+      // Get location from IP
+      const location = geoUtils.getLocationFromIP(ipAddress);
+      
+      // Parse device info
+      console.log('Parsing user agent...');
+      const deviceInfo = deviceUtils.parseUserAgent(req.headers['user-agent']);
+      console.log('Device info:', deviceInfo);
+
+      // Generate server fingerprint
+      const fingerprint = fingerprintUtils.generateServerFingerprint(req);
+
+      // Get user for device tracking
+      const user = await userRepository.findById(userId);
+      
+      // Check if this is a known device
+      const knownDevice = user?.knownDevices?.find(d => d.fingerprint === fingerprint.fingerprint);
+      
+      const isNewDevice = !knownDevice;
+      const trustScore = fingerprintUtils.calculateTrustScore(knownDevice?.locations || []);
+
+      // If new device, update user's known devices
+      if (isNewDevice) {
+        await userRepository.addKnownDevice(userId, {
+          fingerprint: fingerprint.fingerprint,
+          deviceInfo: deviceInfo,
+          location: {
+            ip: ipAddress,
+            city: location.city,
+            country: location.country
+          }
+        });
+
+        // Send alert for new device
+        if (user?.securitySettings?.alertOnNewDevice) {
+          await this.sendNewDeviceAlert(user, deviceInfo, location);
+        }
+      } else {
+        // Update existing device info
+        await userRepository.updateKnownDevice(userId, fingerprint.fingerprint, {
+          lastSeen: new Date(),
+          location: {
+            ip: ipAddress,
+            city: location.city,
+            country: location.country
+          }
+        });
+      }
+
       // Generate session ID
       const sessionId = tokenUtils.generateSessionId();
       
       // Generate tokens
       const { accessToken, refreshToken } = tokenUtils.generateTokens(userId, sessionId);
-
-      // Parse device info
-      console.log('Parsing user agent...');
-      const deviceInfo = deviceUtils.parseUserAgent(req.headers['user-agent']);
-      console.log('Device info:', deviceInfo);
-      
-      const ipAddress = deviceUtils.getClientIp(req);
-      const fingerprint = deviceUtils.generateFingerprint(req);
 
       // Calculate expiry (7 days default)
       const expiresAt = new Date();
@@ -48,28 +94,63 @@ class SessionService {
         refreshToken,
         deviceInfo,
         ipAddress,
+        location,
         userAgent: req.headers['user-agent'],
-        fingerprint,
+        fingerprint: fingerprint.fingerprint,
+        fingerprintConfidence: fingerprint.confidence,
+        isNewDevice,
+        trustScore,
         expiresAt,
         loginMethod: 'password',
         isActive: true,
         isValid: true,
         createdAt: new Date(),
-        lastActive: new Date()
+        lastActive: new Date(),
+        isTrusted: knownDevice?.isTrusted || false,
+        trustScore: trustScore,
+        firstSeen: knownDevice?.firstSeen || new Date(),
+        visitCount: (knownDevice?.visitCount || 0) + 1
       });
 
-      console.log(`Session created: ${sessionId}`);
+      console.log(`Session created: ${sessionId} (New device: ${isNewDevice})`);
 
       return {
         sessionId: session.sessionId,
         accessToken,
         refreshToken,
         expiresAt,
-        deviceInfo
+        deviceInfo,
+        location,
+        isNewDevice,
+        trustScore
       };
     } catch (error) {
       console.error('Error creating session:', error);
       throw error;
+    }
+  }
+
+  // Send alert for new device
+  async sendNewDeviceAlert(user, deviceInfo, location) {
+    try {
+      console.log('\n' + '🔐'.repeat(20));
+      console.log('🔐 SECURITY ALERT: New Device Login');
+      console.log('🔐'.repeat(20));
+      console.log(`User: ${user.username}`);
+      console.log(`Device: ${deviceUtils.getDeviceSummary(deviceInfo)}`);
+      console.log(`Location: ${location.city}, ${location.country} ${geoUtils.getFlagEmoji(location.countryCode)}`);
+      console.log(`Time: ${new Date().toLocaleString()}`);
+      console.log(`IP: ${location.ip || 'Unknown'}`);
+      console.log('🔐'.repeat(20) + '\n');
+      
+      // Here you would integrate with email/SMS/push notification service
+      // await emailService.sendNewDeviceAlert(user.email, deviceInfo, location);
+      // await notificationService.sendPushNotification(user.id, {
+      //   title: 'New Device Login',
+      //   body: `New login from ${deviceInfo.fullBrowser} in ${location.city}`
+      // });
+    } catch (error) {
+      console.error('Error sending new device alert:', error);
     }
   }
 
@@ -165,7 +246,85 @@ class SessionService {
     }
   }
 
-  // Get all active sessions for a user
+  // Get all active sessions for a user with formatted details
+  async getUserSessionsWithDetails(userId, currentSessionId) {
+    try {
+      console.log('📋 Getting sessions with details for user:', userId);
+      
+      const sessions = await sessionRepository.findActiveByUserWithDetails(userId);
+      
+      // Format each session for display
+      const formattedSessions = sessions.map(session => {
+        const isCurrent = session.sessionId === currentSessionId;
+        const location = session.location || { country: 'Unknown', city: 'Unknown', countryCode: 'XX' };
+        
+        // Calculate relative times
+        const loggedInAgo = this.timeAgo(session.createdAt);
+        const lastActiveAgo = this.timeAgo(session.lastActive);
+        const expiresIn = this.timeUntil(session.expiresAt);
+        
+        return {
+          sessionId: session.sessionId,
+          isCurrent,
+          
+          // Device info
+          device: {
+            type: session.deviceInfo?.type || 'unknown',
+            icon: deviceUtils.getDeviceIcon(session.deviceInfo || {}),
+            name: deviceUtils.formatDeviceName(session.deviceInfo || {}),
+            os: session.deviceInfo?.os || 'unknown',
+            osVersion: session.deviceInfo?.osVersion,
+            browser: session.deviceInfo?.browser || 'unknown',
+            browserVersion: session.deviceInfo?.browserVersion,
+            model: session.deviceInfo?.model,
+            fullOs: session.deviceInfo?.fullOs,
+            fullBrowser: session.deviceInfo?.fullBrowser
+          },
+          
+          // Location info
+          location: {
+            country: location.country,
+            city: location.city,
+            flag: geoUtils.getFlagEmoji(location.countryCode),
+            formatted: geoUtils.formatLocation(location),
+            timezone: location.timezone,
+          },
+          
+          // Timing
+          loggedInAt: session.createdAt,
+          lastActive: session.lastActive,
+          expiresAt: session.expiresAt,
+          
+          // Relative times (for display)
+          loggedInAgo,
+          lastActiveAgo,
+          expiresIn,
+          
+          // Status
+          isTrusted: session.isTrusted || false,
+          ipAddress: session.ipAddress,
+          visitCount: session.visitCount || 1,
+          firstSeen: session.firstSeen,
+          
+          // Fingerprint info
+          fingerprint: session.fingerprint,
+          isNewDevice: session.isNewDevice,
+          trustScore: session.trustScore
+        };
+      });
+      
+      return {
+        sessions: formattedSessions,
+        total: formattedSessions.length,
+        currentSession: currentSessionId
+      };
+    } catch (error) {
+      console.error('Error getting user sessions:', error);
+      throw error;
+    }
+  }
+
+  // Get basic user sessions (for backward compatibility)
   async getUserSessions(userId) {
     try {
       const sessions = await sessionRepository.findActiveByUser(userId);
@@ -177,11 +336,34 @@ class SessionService {
         ipAddress: s.ipAddress,
         createdAt: s.createdAt,
         lastActive: s.lastActive,
-        expiresAt: s.expiresAt
+        expiresAt: s.expiresAt,
+        isTrusted: s.isTrusted,
+        fingerprint: s.fingerprint
       }));
     } catch (error) {
       console.error('Error getting user sessions:', error);
       return [];
+    }
+  }
+
+  // Get session by ID
+  async getSessionById(sessionId, userId) {
+    try {
+      const session = await sessionRepository.findById(sessionId);
+      
+      if (!session) {
+        return null;
+      }
+
+      // Check if session belongs to user
+      if (session.userId.toString() !== userId.toString()) {
+        return null;
+      }
+
+      return session;
+    } catch (error) {
+      console.error('Error getting session by ID:', error);
+      return null;
     }
   }
 
@@ -204,6 +386,52 @@ class SessionService {
       console.error('Error terminating session:', error);
       throw error;
     }
+  }
+
+  // Helper: Format time ago (e.g., "2 hours ago")
+  timeAgo(date) {
+    const seconds = Math.floor((new Date() - new Date(date)) / 1000);
+    
+    const intervals = {
+      year: 31536000,
+      month: 2592000,
+      week: 604800,
+      day: 86400,
+      hour: 3600,
+      minute: 60,
+      second: 1
+    };
+    
+    for (const [unit, secondsInUnit] of Object.entries(intervals)) {
+      const interval = Math.floor(seconds / secondsInUnit);
+      if (interval >= 1) {
+        return interval === 1 ? `1 ${unit} ago` : `${interval} ${unit}s ago`;
+      }
+    }
+    
+    return 'just now';
+  }
+
+  // Helper: Format time until (e.g., "in 5 days")
+  timeUntil(date) {
+    const seconds = Math.floor((new Date(date) - new Date()) / 1000);
+    
+    if (seconds < 0) return 'expired';
+    
+    const intervals = {
+      day: 86400,
+      hour: 3600,
+      minute: 60
+    };
+    
+    for (const [unit, secondsInUnit] of Object.entries(intervals)) {
+      const interval = Math.floor(seconds / secondsInUnit);
+      if (interval >= 1) {
+        return interval === 1 ? `in 1 ${unit}` : `in ${interval} ${unit}s`;
+      }
+    }
+    
+    return 'in less than a minute';
   }
 }
 

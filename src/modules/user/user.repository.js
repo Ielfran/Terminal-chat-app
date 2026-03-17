@@ -182,6 +182,119 @@ class UserRepository {
             throw new Error('Failed to get users');
         }
     }
+
+    // src/modules/user/user.repository.js
+
+    // Add this method to your UserRepository class
+    async addKnownDevice(userId, deviceData) {
+      try {
+        console.log('📱 Adding known device for user:', userId);
+        
+        const result = await this.getCollection().updateOne(
+          { _id: new ObjectId(userId) },
+          {
+            $push: {
+              knownDevices: {
+                fingerprint: deviceData.fingerprint,
+                deviceInfo: deviceData.deviceInfo,
+                firstSeen: new Date(),
+                lastSeen: new Date(),
+                visitCount: 1,
+                isTrusted: false,
+                locations: [{
+                  ip: deviceData.location.ip,
+                  city: deviceData.location.city,
+                  country: deviceData.location.country,
+                  timestamp: new Date()
+                }]
+              }
+            }
+          }
+        );
+        
+        console.log(`✅ Added known device, modified: ${result.modifiedCount > 0}`);
+        return result.modifiedCount > 0;
+      } catch (error) {
+        console.error('Error adding known device:', error);
+        throw error;
+      }
+    }
+    
+    async updateKnownDevice(userId, fingerprint, updateData) {
+      try {
+        console.log('📱 Updating known device for user:', userId);
+        
+        const result = await this.getCollection().updateOne(
+          { 
+            _id: new ObjectId(userId),
+            'knownDevices.fingerprint': fingerprint
+          },
+          {
+            $set: {
+              'knownDevices.$.lastSeen': new Date()
+            },
+            $inc: {
+              'knownDevices.$.visitCount': 1
+            },
+            $push: {
+              'knownDevices.$.locations': {
+                ip: updateData.location.ip,
+                city: updateData.location.city,
+                country: updateData.location.country,
+                timestamp: new Date()
+              }
+            }
+          }
+        );
+        
+        console.log(`✅ Updated known device, modified: ${result.modifiedCount > 0}`);
+        return result.modifiedCount > 0;
+      } catch (error) {
+        console.error('Error updating known device:', error);
+        throw error;
+      }
+    }
+    
+    async getKnownDevices(userId) {
+      try {
+        console.log('📱 Getting known devices for user:', userId);
+        
+        const user = await this.getCollection().findOne(
+          { _id: new ObjectId(userId) },
+          { projection: { knownDevices: 1 } }
+        );
+        
+        return user?.knownDevices || [];
+      } catch (error) {
+        console.error('Error getting known devices:', error);
+        return [];
+      }
+    }
+    
+    async trustDevice(userId, fingerprint) {
+      try {
+        console.log('🔐 Trusting device for user:', userId);
+        
+        const result = await this.getCollection().updateOne(
+          { 
+            _id: new ObjectId(userId),
+            'knownDevices.fingerprint': fingerprint
+          },
+          {
+            $set: {
+              'knownDevices.$.isTrusted': true,
+              'knownDevices.$.trustedAt': new Date()
+            }
+          }
+        );
+        
+        console.log(`✅ Trusted device, modified: ${result.modifiedCount > 0}`);
+        return result.modifiedCount > 0;
+      } catch (error) {
+        console.error('Error trusting device:', error);
+        throw error;
+      }
+    }
 }
 
 export default new UserRepository();

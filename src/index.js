@@ -8,8 +8,7 @@ const rl = readline.createInterface({
   terminal: true
 });
 
-// At the top of your index.js, update the variable declarations:
-
+// Variable declarations
 const BASE_URL = 'http://localhost:3000';
 let token = null;              // Legacy token (24h) - for backward compatibility
 let accessToken = null;        // New access token (15m) - for API calls
@@ -23,6 +22,7 @@ let currentChat = {
     type: 'room'
 };
 let inChat = false; // Flag to track if we're in a chat
+let refreshInterval = null;    // For auto token refresh
 
 // Mock data for available chats
 const availablePersonalChats = [
@@ -37,6 +37,17 @@ const availableGroups = [
   { id: 'group3', name: 'Gaming', code: 'GAME789' }
 ];
 
+// Check server health before starting
+const checkServerHealth = async () => {
+    try {
+        const response = await axios.get(`${BASE_URL}/health`);
+        return response.data.status === 'ok';
+    } catch (err) {
+        return false;
+    }
+};
+
+// Main menu
 const menu = () => {
     inChat = false;
     console.log('\n=== Terminal Chat Client ===');
@@ -46,18 +57,26 @@ const menu = () => {
     rl.question('\nChoose an option: ', handleChoice);
 };
 
+// Helper to decode JWT token
+const decodeToken = (token) => {
+    try {
+        const base64Url = token.split('.')[1];
+        const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+        return JSON.parse(atob(base64));
+    } catch (err) {
+        return null;
+    }
+};
+
+// Print message with proper formatting
 const printMessage = (msg) => {
-    // Save current input
     const currentInput = rl.line;
     
-    // Move cursor to the beginning of the line and clear it
     readline.cursorTo(process.stdout, 0);
     readline.clearLine(process.stdout, 0);
     
-    // Print the actual message
     console.log(msg);
     
-    // Restore prompt and input
     if (currentUser && inChat) {
         rl.setPrompt(`${currentUser.username}@${currentRoom}> `);
         rl.prompt();
@@ -67,6 +86,7 @@ const printMessage = (msg) => {
     }
 };
 
+// Handle main menu choices
 const handleChoice = async (choice) => {
     switch (choice) {
         case '1':
@@ -77,7 +97,7 @@ const handleChoice = async (choice) => {
             break;
         case '3':
             console.log('Goodbye!');
-            rl.close();
+            cleanup();
             process.exit(0);
         default:
             console.log('Invalid option, please try again');
@@ -85,6 +105,7 @@ const handleChoice = async (choice) => {
     }
 };
 
+// Login prompt
 const promptLogin = () => {
     rl.question('Username: ', (username) => {
         rl.question('Password: ', async (password) => {
@@ -94,17 +115,19 @@ const promptLogin = () => {
                     password 
                 });
                 
-                // Store BOTH tokens
-                token = response.data.token;              // Legacy token (for backward compatibility)
-                accessToken = response.data.accessToken;  // New short-lived token
-                refreshToken = response.data.refreshToken; // For refreshing
+                // Store all tokens
+                token = response.data.token;
+                accessToken = response.data.accessToken;
+                refreshToken = response.data.refreshToken;
                 sessionId = response.data.sessionId;
-                
                 currentUser = response.data.user;
                 
                 console.log('\n✅ Login successful!');
                 console.log(`Welcome, ${currentUser.username}!`);
                 console.log('Access Token:', accessToken.substring(0, 20) + '...');
+                
+                // Setup auto token refresh
+                setupTokenRefresh();
                 
                 showAuthenticatedMenu();
             } catch (err) {
@@ -115,6 +138,7 @@ const promptLogin = () => {
     });
 };
 
+// Register prompt
 const promptRegister = () => {
     rl.question('Username: ', (username) => {
         rl.question('Password (min 6 chars): ', async (password) => {
@@ -135,6 +159,7 @@ const promptRegister = () => {
     });
 };
 
+// Authenticated menu
 const showAuthenticatedMenu = () => {
     inChat = false;
     console.log('\n=== Authenticated Menu ===');
@@ -142,7 +167,8 @@ const showAuthenticatedMenu = () => {
     console.log('2. 👥 Join Group Chat');
     console.log('3. 🔌 Connect to General Chat');
     console.log('4. 🔑 Verify Token');
-    console.log('5. 🚪 Logout');
+    console.log('5. 📱 View My Devices');
+    console.log('6. 🚪 Logout');
     
     rl.question('\nChoose an option: ', async (choice) => {
         switch (choice) {
@@ -161,6 +187,10 @@ const showAuthenticatedMenu = () => {
                 showAuthenticatedMenu();
                 break;
             case '5':
+                await listSessions();
+                showAuthenticatedMenu();
+                break;
+            case '6':
                 logout();
                 break;
             default:
@@ -170,6 +200,158 @@ const showAuthenticatedMenu = () => {
     });
 };
 
+
+// List all active sessions - UPDATED with auto-refresh
+const listSessions = async () => {
+    if (!accessToken) {
+        console.log('❌ You need to login first');
+        return;
+    }
+    
+    console.log('\n📊 Fetching your active sessions...');
+    
+    try {
+        const response = await axios.get(`${BASE_URL}/sessions`, {
+            headers: { Authorization: `Bearer ${accessToken}` }
+        });
+        
+        const data = response.data.data;
+        
+        console.log('\n' + '━'.repeat(60));
+        console.log(`📊 YOUR ACTIVE SESSIONS (${data.total})`);
+        console.log('━'.repeat(60));
+        
+        if (data.sessions.length === 0) {
+            console.log('No active sessions found');
+        } else {
+            data.sessions.forEach(session => {
+                const current = session.isCurrent ? ' (CURRENT) ' : '';
+                
+                console.log(`\n${session.device.icon} ${session.device.name}${current}`);
+                console.log(`   • Location: ${session.location.formatted} ${session.location.flag}`);
+                console.log(`   • Logged in: ${session.loggedInAgo}`);
+                console.log(`   • Last active: ${session.lastActiveAgo}`);
+                console.log(`   • Session ID: ${session.sessionId.substring(0, 8)}...`);
+                console.log(`   • Status: ${session.isTrusted ? '✓ Trusted device' : '⚠️ New device'}`);
+            });
+        }
+        
+        console.log('\n' + '━'.repeat(60));
+        console.log('Commands:');
+        console.log('  /logout <sessionId>     - Terminate specific session');
+        console.log('  /logout-other           - Logout all other devices');
+        console.log('  /trust <sessionId>      - Mark device as trusted');
+        console.log('  /devices details <id>   - Show detailed device info');
+        console.log('━'.repeat(60) + '\n');
+        
+    } catch (err) {
+        if (err.response?.status === 401) {
+            console.log('🔄 Token expired. Attempting to refresh...');
+            
+            // Try to refresh the token
+            const refreshed = await refreshAccessToken();
+            
+            if (refreshed) {
+                console.log('✅ Token refreshed. Retrying...');
+                await listSessions(); // Retry recursively
+            } else {
+                console.log('❌ Session expired. Please login again.');
+            }
+        } else {
+            console.log('❌ Failed to get sessions:', err.response?.data?.error || err.message);
+        }
+    }
+};
+
+
+// Show detailed session information
+const showSessionDetails = async (sessionId) => {
+    if (!accessToken) {
+        console.log('❌ You need to login first');
+        return;
+    }
+    
+    try {
+        const response = await axios.get(`${BASE_URL}/sessions/${sessionId}`, {
+            headers: { Authorization: `Bearer ${accessToken}` }
+        });
+        
+        const session = response.data.data;
+        
+        console.log('\n' + '━'.repeat(60));
+        console.log('📋 SESSION DETAILS');
+        console.log('━'.repeat(60));
+        console.log(`Session ID: ${session.sessionId}`);
+        console.log(`Device: ${session.device.icon} ${session.device.name}`);
+        console.log(`OS: ${session.device.fullOs}`);
+        console.log(`Browser: ${session.device.fullBrowser}`);
+        console.log(`Location: ${session.location.formatted} ${session.location.flag}`);
+        console.log(`IP Address: ${session.ipAddress}`);
+        console.log(`Logged in: ${session.loggedInAgo} (${new Date(session.loggedInAt).toLocaleString()})`);
+        console.log(`Last active: ${session.lastActiveAgo}`);
+        console.log(`Expires: ${session.expiresIn}`);
+        console.log(`Status: ${session.isTrusted ? '✓ Trusted device' : '⚠️ Not trusted'}`);
+        console.log(`Visit count: ${session.visitCount}`);
+        console.log(`First seen: ${new Date(session.firstSeen).toLocaleString()}`);
+        console.log('━'.repeat(60) + '\n');
+        
+    } catch (err) {
+        if (err.response?.status === 404) {
+            console.log('❌ Session not found');
+        } else {
+            console.log('❌ Failed to get session details:', err.response?.data?.error || err.message);
+        }
+    }
+};
+
+// Logout a specific session
+const logoutSession = async (sessionId) => {
+    if (!accessToken) {
+        console.log('❌ You need to login first');
+        return;
+    }
+    
+    console.log(`🚪 Logging out session: ${sessionId}...`);
+    
+    try {
+        await axios.delete(`${BASE_URL}/sessions/${sessionId}`, {
+            headers: { Authorization: `Bearer ${accessToken}` }
+        });
+        console.log('✅ Session terminated successfully');
+        
+        await listSessions();
+    } catch (err) {
+        if (err.response?.status === 400) {
+            console.log('❌ Cannot terminate current session. Use /logout instead.');
+        } else {
+            console.log('❌ Failed to terminate session:', err.response?.data?.error || err.message);
+        }
+    }
+};
+
+// Logout from all other devices
+const logoutAllOtherDevices = async () => {
+    if (!accessToken) {
+        console.log('❌ You need to login first');
+        return;
+    }
+    
+    console.log('🚪 Logging out from all other devices...');
+    
+    try {
+        const response = await axios.post(`${BASE_URL}/sessions/logout-all`, {}, {
+            headers: { Authorization: `Bearer ${accessToken}` }
+        });
+        
+        console.log(`✅ ${response.data.message}`);
+        
+        await listSessions();
+    } catch (err) {
+        console.log('❌ Failed to logout other devices:', err.response?.data?.error || err.message);
+    }
+};
+
+// Show personal chats
 const showPersonalChats = () => {
     console.log('\n=== Available Users for Personal Chats ===');
     availablePersonalChats.forEach((user, index) => {
@@ -192,13 +374,13 @@ const showPersonalChats = () => {
     });
 };
 
+// Start personal chat
 const startPersonalChat = (userId) => {
-    // Check if user exists in available chats
     const user = availablePersonalChats.find(u => u.id === userId);
     
     if (!user) {
         console.log(`\n❌ User with ID "${userId}" not found. Please select from the list.`);
-        showPersonalChats(); // Show the menu again
+        showPersonalChats();
         return;
     }
 
@@ -224,6 +406,7 @@ const startPersonalChat = (userId) => {
     }
 };
 
+// Show groups
 const showGroups = () => {
     console.log('\n=== Available Group Chats ===');
     availableGroups.forEach((group, index) => {
@@ -246,6 +429,7 @@ const showGroups = () => {
     });
 };
 
+// Join group chat
 const joinGroupChat = (groupId) => {
     const group = availableGroups.find(g => g.id === groupId) || { name: groupId };
 
@@ -272,15 +456,45 @@ const joinGroupChat = (groupId) => {
     }
 };
 
+// Enter chat mode
 const enterChat = () => {
     inChat = true;
     rl.setPrompt(`${currentUser.username}@${currentRoom}> `);
+    rl.prompt();
 };
 
+
+// Trust a device
+const trustDevice = async (sessionId) => {
+    if (!accessToken) {
+        console.log('❌ You need to login first');
+        return;
+    }
+    
+    console.log(`🔐 Marking device as trusted: ${sessionId}...`);
+    
+    try {
+        await axios.post(`${BASE_URL}/sessions/${sessionId}/trust`, {}, {
+            headers: { Authorization: `Bearer ${accessToken}` }
+        });
+        console.log('✅ Device marked as trusted');
+        
+        // Refresh the session list to show updated trust status
+        await listSessions();
+    } catch (err) {
+        console.log('❌ Failed to trust device:', err.response?.data?.error || err.message);
+    }
+};
+
+// Verify token
 const verifyToken = async () => {
     try {
-        // Try with accessToken first, fall back to legacy token
         const tokenToVerify = accessToken || token;
+        
+        if (!tokenToVerify) {
+            console.log('❌ No token available');
+            return;
+        }
         
         const response = await axios.post(`${BASE_URL}/verify`, {}, {
             headers: { Authorization: `Bearer ${tokenToVerify}` }
@@ -288,44 +502,111 @@ const verifyToken = async () => {
         console.log('✅ Token is valid!');
         console.log('User:', response.data.user);
         
-        // If legacy token was used and it worked, we're good
-        // If access token was used, it's also good
     } catch (err) {
         console.log('❌ Token is invalid or expired');
         
-        // Try to refresh if we have refresh token
         if (refreshToken) {
             console.log('🔄 Attempting to refresh token...');
-            await refreshAccessToken();
+            const success = await refreshAccessToken();
+            if (success) {
+                console.log('✅ Please try your command again');
+            }
         }
     }
 };
 
 const refreshAccessToken = async () => {
     try {
+        console.log('🔄 Attempting to refresh token...');
+        
         const response = await axios.post(`${BASE_URL}/refresh`, {
             refreshToken: refreshToken
         });
         
         accessToken = response.data.accessToken;
-        refreshToken = response.data.refreshToken; // New refresh token (if rotated)
+        if (response.data.refreshToken) {
+            refreshToken = response.data.refreshToken;
+        }
         
         console.log('✅ Token refreshed successfully!');
+        console.log('New access token:', accessToken.substring(0, 20) + '...');
         return true;
     } catch (err) {
         console.log('❌ Failed to refresh token:', err.response?.data?.error || err.message);
+        
+        // If refresh fails, token might be invalid - force relogin
+        if (err.response?.status === 401) {
+            console.log('⚠️ Session expired. Please login again.');
+            cleanup();
+            menu();
+        }
         return false;
     }
 };
 
+const setupTokenRefresh = () => {
+    if (refreshInterval) {
+        clearInterval(refreshInterval);
+    }
+    
+    // Check token every 5 minutes
+    refreshInterval = setInterval(async () => {
+        // Always try to refresh if we have a refresh token, regardless of chat state
+        if (refreshToken) {
+            console.log('\n🔄 Checking token status...');
+            
+            // Check if token is about to expire (less than 5 minutes left)
+            const tokenExpired = await isTokenExpired();
+            
+            if (tokenExpired) {
+                console.log('🔄 Token expired or about to expire, refreshing...');
+                await refreshAccessToken();
+            } else {
+                console.log('✅ Token still valid');
+            }
+        }
+    }, 5 * 60 * 1000); // Check every 5 minutes
+};
+
+const isTokenExpired = () => {
+    if (!accessToken) return true;
+    
+    try {
+        // Decode the token (without verification)
+        const base64Url = accessToken.split('.')[1];
+        const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+        const payload = JSON.parse(atob(base64));
+        
+        // Check expiry
+        const expiryTime = payload.exp * 1000; // Convert to milliseconds
+        const currentTime = Date.now();
+        const timeLeft = expiryTime - currentTime;
+        
+        console.log(`⏱️ Token expires in ${Math.round(timeLeft / 60000)} minutes`);
+        
+        // Return true if less than 5 minutes left
+        return timeLeft < 5 * 60 * 1000;
+    } catch (err) {
+        console.log('⚠️ Could not decode token');
+        return true;
+    }
+};
+
+// Connect to WebSocket
 const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) => {
     console.log('Connecting to chat server...');
+
+    if (!accessToken) {
+        console.log('❌ No access token available. Please login again.');
+        return;
+    }
 
     socket = io('http://localhost:3000', {
         auth: { token: accessToken }
     });
     
     socket.on('connect', () => {
+        console.log('✅ Connected to chat server');
         
         if (joinSpecific && chatId && chatType) {
             socket.emit('join-chat', {
@@ -335,7 +616,6 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
             currentChat = { id: chatId, type: chatType };
             currentRoom = `${chatType}:${chatId}`;
         } else {
-            // For general chat, we need to join the room properly
             socket.emit('join-room', currentRoom);
         }
     });
@@ -372,22 +652,36 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
 
     socket.on('new-message', (data) => {
         if (inChat && data.from !== currentUser.id) {
-            // FIXED: read 'content' instead of 'message'
             printMessage(`💬 [${data.chatType}] ${data.fromUsername}: ${data.content}`);
         }
     });
 
+    // Add to your socket.on handlers (around line 500-600)
+    socket.on('security-alert', (data) => {
+        console.log('\n' + '🔐'.repeat(20));
+        console.log('🔐 SECURITY ALERT');
+        console.log('🔐'.repeat(20));
+        console.log(data.message);
+        if (data.device) console.log(`Device: ${data.device}`);
+        if (data.location) console.log(`Location: ${data.location}`);
+        console.log('🔐'.repeat(20) + '\n');
+        
+        if (inChat) {
+            rl.prompt();
+        }
+    });
+
     socket.on('rate-limit-status', (status) => {
-      console.log('\n📊 Your Rate Limit Status:');
-      console.log(`Messages: ${status.messages.remaining}/${status.messages.total} remaining`);
-      if (status.messages.resetIn > 0) {
-        console.log(`Messages reset in: ${status.messages.resetIn}s`);
-      }
-      console.log(`Joins: ${status.joins.remaining}/${status.joins.total} remaining`);
-      if (status.penalized) {
-        console.log('⚠️ Your account is temporarily restricted due to rate limit violations');
-      }
-      console.log('');
+        console.log('\n📊 Your Rate Limit Status:');
+        console.log(`Messages: ${status.messages.remaining}/${status.messages.total} remaining`);
+        if (status.messages.resetIn > 0) {
+            console.log(`Messages reset in: ${status.messages.resetIn}s`);
+        }
+        console.log(`Joins: ${status.joins.remaining}/${status.joins.total} remaining`);
+        if (status.penalized) {
+            console.log('⚠️ Your account is temporarily restricted due to rate limit violations');
+        }
+        console.log('');
     });
     
     socket.on('rate-limit-info', (info) => {
@@ -396,14 +690,12 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
 
     socket.on('room-message', (data) => {
         if (inChat && data.from !== currentUser.id) {
-            // FIXED: read 'content' instead of 'message'
             printMessage(`💬 [#${data.roomId}] ${data.fromUsername}: ${data.content}`);
         }
     });
 
     socket.on('private-message', (data) => {
         if (inChat && data.from !== currentUser.id) {
-            // FIXED: read 'content' instead of 'message'
             printMessage(`📨 [Private from ${data.fromUsername}]: ${data.content}`);
         }
     });
@@ -439,15 +731,15 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     });
 
     socket.on('error', (data) => {
-    if (data.code === 'RATE_LIMITED') {
-        printMessage(`⏱️ ${data.message}`);
-        if (data.retryAfter) {
-            printMessage(`Please wait ${data.retryAfter} seconds before trying again.`);
+        if (data.code === 'RATE_LIMITED') {
+            printMessage(`⏱️ ${data.message}`);
+            if (data.retryAfter) {
+                printMessage(`Please wait ${data.retryAfter} seconds before trying again.`);
+            }
+        } else if (inChat) {
+            printMessage(`❌ Error: ${data.message}`);
         }
-    } else if (inChat) {
-        printMessage(`❌ Error: ${data.message}`);
-    }
-});
+    });
 
     socket.on('disconnect', () => {
         console.log('\n❌ Disconnected from server');
@@ -460,7 +752,7 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     });
 };
 
-// Handles input globally once connected
+// Handle input in chat
 rl.on('line', async (input) => {
     if (!socket || !socket.connected || !inChat) return;
 
@@ -475,8 +767,6 @@ rl.on('line', async (input) => {
             });
             rl.prompt();
         } else {
-            // For general chat, use room-message
-            // FIXED: emit as 'content' instead of 'message'
             socket.emit('room-message', {
                 roomId: currentRoom,
                 content: input.trim()
@@ -486,63 +776,87 @@ rl.on('line', async (input) => {
     }
 });
 
+// Logout function - UPDATED with better error handling
 const logout = async () => {
     console.log('🚪 Logging out...');
     
     try {
-        // Use accessToken for authentication
         if (accessToken) {
-            await axios.post(`${BASE_URL}/logout`, {}, {
-                headers: { Authorization: `Bearer ${accessToken}` }
-            });
-            console.log('✅ Server session terminated');
+            try {
+                await axios.post(`${BASE_URL}/logout`, {}, {
+                    headers: { Authorization: `Bearer ${accessToken}` }
+                });
+                console.log('✅ Server session terminated');
+            } catch (err) {
+                if (err.response?.status === 401) {
+                    console.log('⚠️ Token already expired, cleaning up locally...');
+                } else {
+                    console.log('⚠️ Error during server logout:', err.response?.data?.error || err.message);
+                }
+            }
         }
-    } catch (err) {
-        console.log('⚠️ Error during server logout:', err.response?.data?.error || err.message);
     } finally {
-        // Disconnect WebSocket
-        if (socket) {
-            socket.disconnect();
-        }
-        
-        // Clear ALL tokens
-        token = null;
-        accessToken = null;
-        refreshToken = null;
-        sessionId = null;
-        currentUser = null;
-        currentChat = { id: 'general', type: 'room' };
-        currentRoom = 'general';
-        inChat = false;
-        
+        cleanup();
         console.log('✅ Logged out successfully!');
         menu();
     }
 };
 
+// Cleanup function - UPDATED
+const cleanup = () => {
+    if (socket) {
+        socket.disconnect();
+    }
+    if (refreshInterval) {
+        clearInterval(refreshInterval);
+        refreshInterval = null;
+    }
+    
+    token = null;
+    accessToken = null;
+    refreshToken = null;
+    sessionId = null;
+    currentUser = null;
+    currentChat = { id: 'general', type: 'room' };
+    currentRoom = 'general';
+    inChat = false;
+};
+
+// Exit to menu
 const exitToMenu = () => {
     console.log('\n🔙 Returning to main menu...');
     inChat = false;
     showAuthenticatedMenu();
 };
 
+// Handle commands
 const handleCommand = (command) => {
     const parts = command.split(' ');
     const cmd = parts[0].toLowerCase();
 
     switch (cmd) {
         case '/help':
-            console.log('\n📋 Available commands:');
-            console.log('  /help        - Show this help');
-            console.log('  /exit        - Exit to main menu');
-            console.log('  /rooms       - List available rooms');
-            console.log('  /join [room] - Join a room');
-            console.log('  /personal    - List personal chats');
-            console.log('  /groups      - List group chats');
-            console.log('  /users       - Show users in current chat');
-            console.log('  /clear       - Clear screen');
-            console.log('  /logout      - Disconnect and logout');
-            console.log('  /quit        - Exit application\n');
+            console.log('\n' + '━'.repeat(60));
+            console.log('📋 AVAILABLE COMMANDS');
+            console.log('━'.repeat(60));
+            console.log('  /help              - Show this help');
+            console.log('  /exit              - Exit to main menu');
+            console.log('  /quit              - Exit application');
+            console.log('\n📱 CHAT COMMANDS:');
+            console.log('  /join [room]       - Join a room');
+            console.log('  /personal          - List personal chats');
+            console.log('  /groups            - List group chats');
+            console.log('  /users             - Show users in current chat');
+            console.log('  /clear             - Clear screen');
+            console.log('\n🔐 SESSION COMMANDS:');
+            console.log('  /devices           - List all active devices');
+            console.log('  /devices details <id> - Show device details');
+            console.log('  /devices trust <id>   - Mark device as trusted');
+            console.log('  /logout <id>       - Logout specific device');
+            console.log('  /logout-other      - Logout all other devices');
+            console.log('  /limits            - Show rate limit status');
+            console.log('  /token             - Show token information');
+            console.log('━'.repeat(60) + '\n');
             break;
 
         case '/exit':
@@ -556,6 +870,9 @@ const handleCommand = (command) => {
                 socket.emit('join-room', currentRoom);
                 console.log(`🚪 Joined room: #${currentRoom}`);
                 rl.setPrompt(`${currentUser.username}@${currentRoom}> `);
+                rl.prompt();
+            } else {
+                console.log('❌ Please specify a room. Usage: /join <roomName>');
             }
             break;
 
@@ -589,6 +906,25 @@ const handleCommand = (command) => {
         case '/clear':
             console.clear();
             break;
+        
+        case '/devices':
+        case '/sessions':
+            if (parts.length > 1 && parts[1] === 'details') {
+                if (parts[2]) {
+                    showSessionDetails(parts[2]);
+                } else {
+                    console.log('❌ Please provide a session ID. Usage: /devices details <sessionId>');
+                }
+            } else if (parts.length > 1 && parts[1] === 'trust') {
+                if (parts[2]) {
+                    trustDevice(parts[2]);
+                } else {
+                    console.log('❌ Please provide a session ID. Usage: /devices trust <sessionId>');
+                }
+            } else {
+                listSessions();
+            }
+            break;
 
         case '/limits':
             console.log('\n⏱️ Rate Limits:');
@@ -598,16 +934,64 @@ const handleCommand = (command) => {
             console.log('  • Login attempts: 5 per 15 minutes');
             console.log('  • Registration: 3 per hour\n');
             if (socket && socket.connected) {
-              socket.emit('get-rate-limit-status');
+                socket.emit('get-rate-limit-status');
             }
             break;
 
         case '/logout':
-            logout();
+            if (parts.length > 1) {
+                logoutSession(parts[1]);
+            } else {
+                logout();
+            }
+            break;
+
+        case '/logout-other':
+            logoutAllOtherDevices();
+            break;
+
+        case '/trust':
+            if (parts.length > 1) {
+                trustDevice(parts[1]);
+            } else {
+                console.log('❌ Please provide a session ID. Usage: /trust <sessionId>');
+            }
+            break;
+
+        case '/token':
+            if (!accessToken) {
+                console.log('❌ No token available');
+                return;
+            }
+
+            try {
+                const base64Url = accessToken.split('.')[1];
+                const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+                const payload = JSON.parse(atob(base64));
+
+                const expiryTime = new Date(payload.exp * 1000);
+                const currentTime = new Date();
+                const timeLeft = Math.round((expiryTime - currentTime) / 60000); // minutes
+
+                console.log('\n🔐 TOKEN INFORMATION');
+                console.log('━'.repeat(40));
+                console.log(`User ID: ${payload.userId}`);
+                console.log(`Session ID: ${payload.sessionId}`);
+                console.log(`Token type: ${payload.type}`);
+                console.log(`Issued at: ${new Date(payload.iat * 1000).toLocaleString()}`);
+                console.log(`Expires at: ${expiryTime.toLocaleString()}`);
+                console.log(`Time left: ${timeLeft} minutes`);
+                console.log(`Status: ${timeLeft < 5 ? '⚠️ Expiring soon' : '✅ Valid'}`);
+                console.log('━'.repeat(40) + '\n');
+
+            } catch (err) {
+                console.log('❌ Could not decode token');
+            }
             break;
 
         case '/quit':
             console.log('👋 Goodbye!');
+            cleanup();
             process.exit(0);
 
         default:
@@ -615,5 +999,22 @@ const handleCommand = (command) => {
     }
 };
 
+// Start the application
 console.log('Welcome to Terminal Chat!');
-menu();
+console.log('🔍 Checking server connection...');
+
+checkServerHealth().then(isHealthy => {
+    if (isHealthy) {
+        console.log('✅ Server is running');
+    } else {
+        console.log('❌ Server is not reachable. Make sure the server is running on port 3000.');
+    }
+    menu();
+});
+
+// Handle exit
+process.on('SIGINT', () => {
+    console.log('\n\n👋 Goodbye!');
+    cleanup();
+    process.exit(0);
+});

@@ -1,7 +1,34 @@
 const UserSchema = {
   username: { type: 'string', required: true, unique: true},
   password: { type: 'string', required: true},
-  createdAt: { type: 'date', default: new Date()}
+  createdAt: { type: 'date', default: new Date()},
+
+  knownDevices : [{
+      fingerprint: { type: 'string', required: true },
+    firstSeen: { type: 'date', default: new Date() },
+    lastSeen: { type: 'date', default: new Date() },
+    visitCount: { type: 'number', default: 1 },
+    isTrusted: { type: 'boolean', default: false },
+    trustedAt: { type: 'date' },
+    deviceInfo: {
+      type: { type: 'string' },
+      os: { type: 'string' },
+      browser: { type: 'string' },
+      model: { type: 'string' }
+    },
+    locations: [{
+      ip: { type: 'string' },
+      city: { type: 'string' },
+      country: { type: 'string' },
+      timestamp: { type: 'date' }
+    }]
+  }],
+
+  securitySettings: {
+    alertOnNewDevice: { type: 'boolean', default: true },
+    require2FAOnNewDevice: { type: 'boolean', default: false },
+    maxTrustedDevices: { type: 'number', default: 10 }
+  }
 };
 
 /* this defines the nature of the data and how it should be, just the data nothing else */

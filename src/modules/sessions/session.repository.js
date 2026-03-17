@@ -26,14 +26,49 @@ class SessionRepository
   {
     try {
       console.log('📝 Creating session in database...');
-      const result = await this.collection().insertOne({
+      
+      const session = {
         ...sessionData,
+        deviceInfo: {
+          type            : sessionData.deviceInfo?.type            || 'unknown',
+          os              : sessionData.deviceInfo?.os              || 'unknown',
+          osVersion       : sessionData.deviceInfo?.osVersion       || 'unknown',
+          browser         : sessionData.deviceInfo?.browser         || 'unknown',
+          browserVersion  : sessionData.deviceInfo?.browserVersion  || 'unknown',
+          model           : sessionData.deviceInfo?.model           || 'unknown',
+          vendor          : sessionData.deviceInfo?.vendor          || 'unknown',
+          isMobile        : sessionData.deviceInfo?.isMobile        || 'unknown',
+          isTablet        : sessionData.deviceInfo?.isTablet        || 'unknown',
+          isDesktop       : sessionData.deviceInfo?.isDesktop       || 'unknown',
+        },
+
+        location: {
+          country:      sessionData.location?.country     || 'unknown',
+          countryCode:  sessionData.location?.countryCode || 'unknown',
+          city:         sessionData.location?.city        || 'unknown',
+          region:       sessionData.location?.region      || 'unknown',
+          timezone:     sessionData.location?.timezone    || 'unknown',
+          latitude:     sessionData.location?.latitude    || null,
+          longitude:    sessionData.location?.longitude   || null,
+        },
+
+        ipAddress : sessionData.ipAddress || 'unknown',
+        ipType : sessionData.ipType || 'unknown',
+
         createdAt: new Date(),
         lastActive: new Date(),
-        isActive: true,
-        isValid: true
-      });
+        expiresAt: sessionData.expiresAt,
 
+        isActive: true,
+        isValid: true,
+
+        isTrusted: false,
+        trustScore: 0,
+        firstSeen: new Date(),
+        visitCount: 1,
+      };
+
+      const result = await this.collection().insertOne(session);
       console.log('✅ Session created with ID:', result.insertedId);
       return {
         _id: result.insertedId,
@@ -45,6 +80,38 @@ class SessionRepository
     }
   }
   
+  async findActiveByUserWithDetails(userId)
+  {
+    try {
+      console.log('Finding active sessions for user:', userId);
+
+      const sessions = await this.collection()
+        .find({
+          userId: new ObjectId(userId),
+          isActive: true,
+          expiresAt: { $gt: new Date() }
+        })
+        .sort({ lastActive: -1 })
+        .toArray();
+
+      console.log(`Found ${sessions.length} active sessions`);
+      return sessions;
+    } catch (error) {
+      console.error('Error finding user sessions:', error);
+      return [];
+    }
+  }
+
+  async findByIdWithDetails(sessionId)
+  {
+    try {
+      return await this.collection().findOne({ sessionId });
+    } catch (error) {
+      console.error('Error finding session by ID:', error);
+      return null;
+    }
+  }
+
   async findByAccessToken(accessToken)
   {
     try {

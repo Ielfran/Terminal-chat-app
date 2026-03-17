@@ -39,7 +39,7 @@ class AuthService
       };
     } catch (error) {
       console.error('❌ Registration service error:', error.message);
-      throw error; // Pass the error up to controller
+      throw error;
     }
   }
 
@@ -174,6 +174,20 @@ class AuthService
       return sessionsWithCurrent;
     } catch (error) {
       console.error('❌ Failed to get user sessions:', error);
+      throw error;
+    }
+  }
+
+  // NEW: Get sessions with detailed formatting
+  async getUserSessionsWithDetails(userId, currentSessionId)
+  {
+    try {
+      console.log('📋 Getting detailed sessions for user:', userId);
+      const sessionsData = await sessionService.getUserSessionsWithDetails(userId, currentSessionId);
+      console.log(`✅ Found ${sessionsData.total} active sessions with details`);
+      return sessionsData;
+    } catch (error) {
+      console.error('❌ Failed to get detailed user sessions:', error);
       throw error;
     }
   }
