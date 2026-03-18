@@ -10,6 +10,9 @@ const rl = readline.createInterface({
 
 // Variable declarations
 const BASE_URL = 'http://localhost:3000';
+// FIXED: Add proper user agent for device detection
+axios.defaults.headers.common['User-Agent'] = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+
 let token = null;              // Legacy token (24h) - for backward compatibility
 let accessToken = null;        // New access token (15m) - for API calls
 let refreshToken = null;       // Refresh token (7d) - for getting new access tokens
@@ -169,9 +172,16 @@ const showAuthenticatedMenu = () => {
     console.log('4. 🔑 Verify Token');
     console.log('5. 📱 View My Devices');
     console.log('6. 🚪 Logout');
+    console.log('\n💡 You can also type commands like /cleanup, /devices, /token here');
     
-    rl.question('\nChoose an option: ', async (choice) => {
-        switch (choice) {
+    rl.question('\nChoose an option: ', async (input) => {
+         if (input.startsWith('/')) {
+            await handleCommand(input);
+            showAuthenticatedMenu(); // Return to menu after command
+            return;
+        }
+        
+        switch (input) {
             case '1':
                 showPersonalChats();
                 break;
@@ -191,7 +201,7 @@ const showAuthenticatedMenu = () => {
                 showAuthenticatedMenu();
                 break;
             case '6':
-                logout();
+                await logout();
                 break;
             default:
                 console.log('Invalid option');
@@ -200,8 +210,7 @@ const showAuthenticatedMenu = () => {
     });
 };
 
-
-// List all active sessions - UPDATED with auto-refresh
+// List all active sessions
 const listSessions = async () => {
     if (!accessToken) {
         console.log('❌ You need to login first');
@@ -248,12 +257,11 @@ const listSessions = async () => {
         if (err.response?.status === 401) {
             console.log('🔄 Token expired. Attempting to refresh...');
             
-            // Try to refresh the token
             const refreshed = await refreshAccessToken();
             
             if (refreshed) {
                 console.log('✅ Token refreshed. Retrying...');
-                await listSessions(); // Retry recursively
+                await listSessions();
             } else {
                 console.log('❌ Session expired. Please login again.');
             }
@@ -262,7 +270,6 @@ const listSessions = async () => {
         }
     }
 };
-
 
 // Show detailed session information
 const showSessionDetails = async (sessionId) => {
@@ -463,7 +470,6 @@ const enterChat = () => {
     rl.prompt();
 };
 
-
 // Trust a device
 const trustDevice = async (sessionId) => {
     if (!accessToken) {
@@ -479,7 +485,6 @@ const trustDevice = async (sessionId) => {
         });
         console.log('✅ Device marked as trusted');
         
-        // Refresh the session list to show updated trust status
         await listSessions();
     } catch (err) {
         console.log('❌ Failed to trust device:', err.response?.data?.error || err.message);
@@ -515,6 +520,48 @@ const verifyToken = async () => {
     }
 };
 
+// FIXED: Cleanup old sessions
+const cleanupOldSessions = async () => {
+    if (!accessToken) {
+        console.log('❌ You need to login first');
+        return;
+    }
+    
+    console.log('🧹 Cleaning up old sessions...');
+    
+    try {
+        const response = await axios.post(`${BASE_URL}/sessions/cleanup`, {}, {
+            headers: { Authorization: `Bearer ${accessToken}` }
+        });
+        
+        console.log(`✅ ${response.data.message}`);
+        await listSessions();
+    } catch (err) {
+        console.log('❌ Failed to cleanup sessions:', err.response?.data?.error || err.message);
+    }
+};
+
+// FIXED: Cleanup all sessions
+const cleanupAllSessions = async () => {
+    if (!accessToken) {
+        console.log('❌ You need to login first');
+        return;
+    }
+    
+    console.log('🧹 Cleaning up ALL sessions...');
+    
+    try {
+        const response = await axios.post(`${BASE_URL}/sessions/cleanup-all`, {}, {
+            headers: { Authorization: `Bearer ${accessToken}` }
+        });
+        
+        console.log(`✅ ${response.data.message}`);
+        await listSessions();
+    } catch (err) {
+        console.log('❌ Failed to cleanup sessions:', err.response?.data?.error || err.message);
+    }
+};
+
 const refreshAccessToken = async () => {
     try {
         console.log('🔄 Attempting to refresh token...');
@@ -534,7 +581,6 @@ const refreshAccessToken = async () => {
     } catch (err) {
         console.log('❌ Failed to refresh token:', err.response?.data?.error || err.message);
         
-        // If refresh fails, token might be invalid - force relogin
         if (err.response?.status === 401) {
             console.log('⚠️ Session expired. Please login again.');
             cleanup();
@@ -549,13 +595,10 @@ const setupTokenRefresh = () => {
         clearInterval(refreshInterval);
     }
     
-    // Check token every 5 minutes
     refreshInterval = setInterval(async () => {
-        // Always try to refresh if we have a refresh token, regardless of chat state
         if (refreshToken) {
             console.log('\n🔄 Checking token status...');
             
-            // Check if token is about to expire (less than 5 minutes left)
             const tokenExpired = await isTokenExpired();
             
             if (tokenExpired) {
@@ -565,26 +608,23 @@ const setupTokenRefresh = () => {
                 console.log('✅ Token still valid');
             }
         }
-    }, 5 * 60 * 1000); // Check every 5 minutes
+    }, 5 * 60 * 1000);
 };
 
 const isTokenExpired = () => {
     if (!accessToken) return true;
     
     try {
-        // Decode the token (without verification)
         const base64Url = accessToken.split('.')[1];
         const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
         const payload = JSON.parse(atob(base64));
         
-        // Check expiry
-        const expiryTime = payload.exp * 1000; // Convert to milliseconds
+        const expiryTime = payload.exp * 1000;
         const currentTime = Date.now();
         const timeLeft = expiryTime - currentTime;
         
         console.log(`⏱️ Token expires in ${Math.round(timeLeft / 60000)} minutes`);
         
-        // Return true if less than 5 minutes left
         return timeLeft < 5 * 60 * 1000;
     } catch (err) {
         console.log('⚠️ Could not decode token');
@@ -651,12 +691,14 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     });
 
     socket.on('new-message', (data) => {
+        /* console.log('📨 Received message data:', data);
+         */
         if (inChat && data.from !== currentUser.id) {
-            printMessage(`💬 [${data.chatType}] ${data.fromUsername}: ${data.content}`);
+            const username = data.fromUsername || data.username || data.senderName || 'Unknown';
+            printMessage(`💬 [${data.chatType}] ${username}: ${data.content}`);
         }
     });
 
-    // Add to your socket.on handlers (around line 500-600)
     socket.on('security-alert', (data) => {
         console.log('\n' + '🔐'.repeat(20));
         console.log('🔐 SECURITY ALERT');
@@ -701,8 +743,11 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     });
 
     socket.on('user-joined', (data) => {
+        console.log('👤 User joined data:', data); // ADD DEBUG
+        
         if (inChat && data.userId !== currentUser.id) {
-            printMessage(`🟢 ${data.username} joined the chat`);
+            const username = data.username || data.fromUsername || 'Unknown';
+            printMessage(`🟢 ${username} joined the chat`);
         }
     });
 
@@ -757,7 +802,7 @@ rl.on('line', async (input) => {
     if (!socket || !socket.connected || !inChat) return;
 
     if (input.startsWith('/')) {
-        handleCommand(input);
+        await handleCommand(input);
     } else if (input.trim()) {
         if (currentChat.type === 'personal' || currentChat.type === 'group') {
             socket.emit('send-message', {
@@ -776,7 +821,7 @@ rl.on('line', async (input) => {
     }
 });
 
-// Logout function - UPDATED with better error handling
+// Logout function
 const logout = async () => {
     console.log('🚪 Logging out...');
     
@@ -802,7 +847,7 @@ const logout = async () => {
     }
 };
 
-// Cleanup function - UPDATED
+// Cleanup function
 const cleanup = () => {
     if (socket) {
         socket.disconnect();
@@ -830,7 +875,7 @@ const exitToMenu = () => {
 };
 
 // Handle commands
-const handleCommand = (command) => {
+const handleCommand = async (command) => {
     const parts = command.split(' ');
     const cmd = parts[0].toLowerCase();
 
@@ -839,23 +884,24 @@ const handleCommand = (command) => {
             console.log('\n' + '━'.repeat(60));
             console.log('📋 AVAILABLE COMMANDS');
             console.log('━'.repeat(60));
-            console.log('  /help              - Show this help');
-            console.log('  /exit              - Exit to main menu');
-            console.log('  /quit              - Exit application');
-            console.log('\n📱 CHAT COMMANDS:');
+            console.log('📱 CHAT COMMANDS (type these while in a chat):');
             console.log('  /join [room]       - Join a room');
             console.log('  /personal          - List personal chats');
             console.log('  /groups            - List group chats');
             console.log('  /users             - Show users in current chat');
             console.log('  /clear             - Clear screen');
-            console.log('\n🔐 SESSION COMMANDS:');
+            console.log('\n🔐 SESSION COMMANDS (available anywhere with /):');
             console.log('  /devices           - List all active devices');
             console.log('  /devices details <id> - Show device details');
             console.log('  /devices trust <id>   - Mark device as trusted');
             console.log('  /logout <id>       - Logout specific device');
             console.log('  /logout-other      - Logout all other devices');
+            console.log('  /cleanup           - Clean up old sessions');
+            console.log('  /cleanup-all       - Clean up ALL other sessions');
             console.log('  /limits            - Show rate limit status');
             console.log('  /token             - Show token information');
+            console.log('  /help              - Show this help');
+            console.log('  /quit              - Exit application');
             console.log('━'.repeat(60) + '\n');
             break;
 
@@ -911,18 +957,18 @@ const handleCommand = (command) => {
         case '/sessions':
             if (parts.length > 1 && parts[1] === 'details') {
                 if (parts[2]) {
-                    showSessionDetails(parts[2]);
+                    await showSessionDetails(parts[2]);
                 } else {
                     console.log('❌ Please provide a session ID. Usage: /devices details <sessionId>');
                 }
             } else if (parts.length > 1 && parts[1] === 'trust') {
                 if (parts[2]) {
-                    trustDevice(parts[2]);
+                    await trustDevice(parts[2]);
                 } else {
                     console.log('❌ Please provide a session ID. Usage: /devices trust <sessionId>');
                 }
             } else {
-                listSessions();
+                await listSessions();
             }
             break;
 
@@ -940,24 +986,32 @@ const handleCommand = (command) => {
 
         case '/logout':
             if (parts.length > 1) {
-                logoutSession(parts[1]);
+                await logoutSession(parts[1]);
             } else {
-                logout();
+                await logout();
             }
             break;
 
         case '/logout-other':
-            logoutAllOtherDevices();
+            await logoutAllOtherDevices();
             break;
 
         case '/trust':
             if (parts.length > 1) {
-                trustDevice(parts[1]);
+                await trustDevice(parts[1]);
             } else {
                 console.log('❌ Please provide a session ID. Usage: /trust <sessionId>');
             }
             break;
+        
+        case '/cleanup':
+            await cleanupOldSessions();
+            break;
 
+        case '/cleanup-all':
+            await cleanupAllSessions();
+            break;
+        
         case '/token':
             if (!accessToken) {
                 console.log('❌ No token available');
@@ -971,7 +1025,7 @@ const handleCommand = (command) => {
 
                 const expiryTime = new Date(payload.exp * 1000);
                 const currentTime = new Date();
-                const timeLeft = Math.round((expiryTime - currentTime) / 60000); // minutes
+                const timeLeft = Math.round((expiryTime - currentTime) / 60000);
 
                 console.log('\n🔐 TOKEN INFORMATION');
                 console.log('━'.repeat(40));

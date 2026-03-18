@@ -20,18 +20,37 @@ class SocketServer
         methods: ['GET', 'POST']
       }
     });
-
+    
     this.io.use(async (socket, next) => {
       try {
         const token = socket.handshake.auth.token;
         if (!token) {
-            return next(new Error('Authentication required'));
+          console.log('❌ WebSocket: No token provided');
+          return next(new Error('Authentication required'));
         }
+
+        console.log('🔑 WebSocket: Verifying token...');
+        console.log('Token prefix:', token.substring(0, 20) + '...');
+
+        // Try to decode without verification to see what's in it
+        try {
+          const base64Url = token.split('.')[1];
+          const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+          const payload = JSON.parse(atob(base64));
+          console.log('Token payload:', payload);
+        } catch (e) {
+          console.log('Could not decode token payload');
+        }
+
         const user = await authService.verifyToken(token);
-        socket.userId = user.id;
+
+        socket.userId = user.id || user.userId;
         socket.username = user.username;
+
+        console.log(`✅ WebSocket authenticated for user: ${socket.username}`);
         next();
       } catch (err) {
+        console.error('❌ WebSocket auth error:', err.message);
         next(new Error('Invalid token'));
       }
     });

@@ -28,8 +28,11 @@ app.post('/verify', requireAuth, authController.verify);
 app.get('/sessions', requireAuth, authController.getSessions);
 app.get('/sessions/current', requireAuth, authController.getCurrentSession);
 app.delete('/sessions/:sessionId', requireAuth, authController.terminateSession);
+app.post('/sessions/:sessionId/trust', requireAuth, sessionController.trustDevice);
 
-// Health check (public)
+app.post('/sessions/cleanup', requireAuth, sessionController.cleanupOldSessions);
+app.post('/sessions/cleanup-all', requireAuth, sessionController.cleanupAllSessions);
+
 app.get('/health', (req, res) => {
     res.json({ 
         status: 'ok', 

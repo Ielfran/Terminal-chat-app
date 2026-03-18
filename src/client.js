@@ -1,7 +1,7 @@
 const WebSocket = require('ws');
 const readline = require('readline');
 
-const WS_URL = 'ws://localhost:8081/chat';
+const WS_URL = 'ws://localhost:3000';
 
 console.log(`Connecting to ${WS_URL}...`);
 

@@ -28,8 +28,11 @@ app.post('/verify', requireAuth, authController.verify);
 app.get('/sessions', requireAuth, authController.getSessions);
 app.get('/sessions/current', requireAuth, authController.getCurrentSession);
 app.delete('/sessions/:sessionId', requireAuth, authController.terminateSession);
+app.post('/sessions/:sessionId/trust', requireAuth, sessionController.trustDevice);
 
-// Health check (public)
+app.post('/sessions/cleanup', requireAuth, sessionController.cleanupOldSessions);
+app.post('/sessions/cleanup-all', requireAuth, sessionController.cleanupAllSessions);
+
 app.get('/health', (req, res) => {
     res.json({ 
         status: 'ok', 
@@ -443,9 +446,11 @@ const rl = readline.createInterface({
   terminal: true
 });
 
-// At the top of your index.js, update the variable declarations:
-
+// Variable declarations
 const BASE_URL = 'http://localhost:3000';
+// FIXED: Add proper user agent for device detection
+axios.defaults.headers.common['User-Agent'] = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+
 let token = null;              // Legacy token (24h) - for backward compatibility
 let accessToken = null;        // New access token (15m) - for API calls
 let refreshToken = null;       // Refresh token (7d) - for getting new access tokens
@@ -458,6 +463,7 @@ let currentChat = {
     type: 'room'
 };
 let inChat = false; // Flag to track if we're in a chat
+let refreshInterval = null;    // For auto token refresh
 
 // Mock data for available chats
 const availablePersonalChats = [
@@ -472,6 +478,17 @@ const availableGroups = [
   { id: 'group3', name: 'Gaming', code: 'GAME789' }
 ];
 
+// Check server health before starting
+const checkServerHealth = async () => {
+    try {
+        const response = await axios.get(`${BASE_URL}/health`);
+        return response.data.status === 'ok';
+    } catch (err) {
+        return false;
+    }
+};
+
+// Main menu
 const menu = () => {
     inChat = false;
     console.log('\n=== Terminal Chat Client ===');
@@ -481,18 +498,26 @@ const menu = () => {
     rl.question('\nChoose an option: ', handleChoice);
 };
 
+// Helper to decode JWT token
+const decodeToken = (token) => {
+    try {
+        const base64Url = token.split('.')[1];
+        const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+        return JSON.parse(atob(base64));
+    } catch (err) {
+        return null;
+    }
+};
+
+// Print message with proper formatting
 const printMessage = (msg) => {
-    // Save current input
     const currentInput = rl.line;
     
-    // Move cursor to the beginning of the line and clear it
     readline.cursorTo(process.stdout, 0);
     readline.clearLine(process.stdout, 0);
     
-    // Print the actual message
     console.log(msg);
     
-    // Restore prompt and input
     if (currentUser && inChat) {
         rl.setPrompt(`${currentUser.username}@${currentRoom}> `);
         rl.prompt();
@@ -502,6 +527,7 @@ const printMessage = (msg) => {
     }
 };
 
+// Handle main menu choices
 const handleChoice = async (choice) => {
     switch (choice) {
         case '1':
@@ -512,7 +538,7 @@ const handleChoice = async (choice) => {
             break;
         case '3':
             console.log('Goodbye!');
-            rl.close();
+            cleanup();
             process.exit(0);
         default:
             console.log('Invalid option, please try again');
@@ -520,6 +546,7 @@ const handleChoice = async (choice) => {
     }
 };
 
+// Login prompt
 const promptLogin = () => {
     rl.question('Username: ', (username) => {
         rl.question('Password: ', async (password) => {
@@ -529,17 +556,19 @@ const promptLogin = () => {
                     password 
                 });
                 
-                // Store BOTH tokens
-                token = response.data.token;              // Legacy token (for backward compatibility)
-                accessToken = response.data.accessToken;  // New short-lived token
-                refreshToken = response.data.refreshToken; // For refreshing
+                // Store all tokens
+                token = response.data.token;
+                accessToken = response.data.accessToken;
+                refreshToken = response.data.refreshToken;
                 sessionId = response.data.sessionId;
-                
                 currentUser = response.data.user;
                 
                 console.log('\n✅ Login successful!');
                 console.log(`Welcome, ${currentUser.username}!`);
                 console.log('Access Token:', accessToken.substring(0, 20) + '...');
+                
+                // Setup auto token refresh
+                setupTokenRefresh();
                 
                 showAuthenticatedMenu();
             } catch (err) {
@@ -550,6 +579,7 @@ const promptLogin = () => {
     });
 };
 
+// Register prompt
 const promptRegister = () => {
     rl.question('Username: ', (username) => {
         rl.question('Password (min 6 chars): ', async (password) => {
@@ -570,6 +600,7 @@ const promptRegister = () => {
     });
 };
 
+// Authenticated menu
 const showAuthenticatedMenu = () => {
     inChat = false;
     console.log('\n=== Authenticated Menu ===');
@@ -577,7 +608,8 @@ const showAuthenticatedMenu = () => {
     console.log('2. 👥 Join Group Chat');
     console.log('3. 🔌 Connect to General Chat');
     console.log('4. 🔑 Verify Token');
-    console.log('5. 🚪 Logout');
+    console.log('5. 📱 View My Devices');
+    console.log('6. 🚪 Logout');
     
     rl.question('\nChoose an option: ', async (choice) => {
         switch (choice) {
@@ -596,6 +628,10 @@ const showAuthenticatedMenu = () => {
                 showAuthenticatedMenu();
                 break;
             case '5':
+                await listSessions();
+                showAuthenticatedMenu();
+                break;
+            case '6':
                 logout();
                 break;
             default:
@@ -605,6 +641,155 @@ const showAuthenticatedMenu = () => {
     });
 };
 
+// List all active sessions
+const listSessions = async () => {
+    if (!accessToken) {
+        console.log('❌ You need to login first');
+        return;
+    }
+    
+    console.log('\n📊 Fetching your active sessions...');
+    
+    try {
+        const response = await axios.get(`${BASE_URL}/sessions`, {
+            headers: { Authorization: `Bearer ${accessToken}` }
+        });
+        
+        const data = response.data.data;
+        
+        console.log('\n' + '━'.repeat(60));
+        console.log(`📊 YOUR ACTIVE SESSIONS (${data.total})`);
+        console.log('━'.repeat(60));
+        
+        if (data.sessions.length === 0) {
+            console.log('No active sessions found');
+        } else {
+            data.sessions.forEach(session => {
+                const current = session.isCurrent ? ' (CURRENT) ' : '';
+                
+                console.log(`\n${session.device.icon} ${session.device.name}${current}`);
+                console.log(`   • Location: ${session.location.formatted} ${session.location.flag}`);
+                console.log(`   • Logged in: ${session.loggedInAgo}`);
+                console.log(`   • Last active: ${session.lastActiveAgo}`);
+                console.log(`   • Session ID: ${session.sessionId.substring(0, 8)}...`);
+                console.log(`   • Status: ${session.isTrusted ? '✓ Trusted device' : '⚠️ New device'}`);
+            });
+        }
+        
+        console.log('\n' + '━'.repeat(60));
+        console.log('Commands:');
+        console.log('  /logout <sessionId>     - Terminate specific session');
+        console.log('  /logout-other           - Logout all other devices');
+        console.log('  /trust <sessionId>      - Mark device as trusted');
+        console.log('  /devices details <id>   - Show detailed device info');
+        console.log('━'.repeat(60) + '\n');
+        
+    } catch (err) {
+        if (err.response?.status === 401) {
+            console.log('🔄 Token expired. Attempting to refresh...');
+            
+            const refreshed = await refreshAccessToken();
+            
+            if (refreshed) {
+                console.log('✅ Token refreshed. Retrying...');
+                await listSessions();
+            } else {
+                console.log('❌ Session expired. Please login again.');
+            }
+        } else {
+            console.log('❌ Failed to get sessions:', err.response?.data?.error || err.message);
+        }
+    }
+};
+
+// Show detailed session information
+const showSessionDetails = async (sessionId) => {
+    if (!accessToken) {
+        console.log('❌ You need to login first');
+        return;
+    }
+    
+    try {
+        const response = await axios.get(`${BASE_URL}/sessions/${sessionId}`, {
+            headers: { Authorization: `Bearer ${accessToken}` }
+        });
+        
+        const session = response.data.data;
+        
+        console.log('\n' + '━'.repeat(60));
+        console.log('📋 SESSION DETAILS');
+        console.log('━'.repeat(60));
+        console.log(`Session ID: ${session.sessionId}`);
+        console.log(`Device: ${session.device.icon} ${session.device.name}`);
+        console.log(`OS: ${session.device.fullOs}`);
+        console.log(`Browser: ${session.device.fullBrowser}`);
+        console.log(`Location: ${session.location.formatted} ${session.location.flag}`);
+        console.log(`IP Address: ${session.ipAddress}`);
+        console.log(`Logged in: ${session.loggedInAgo} (${new Date(session.loggedInAt).toLocaleString()})`);
+        console.log(`Last active: ${session.lastActiveAgo}`);
+        console.log(`Expires: ${session.expiresIn}`);
+        console.log(`Status: ${session.isTrusted ? '✓ Trusted device' : '⚠️ Not trusted'}`);
+        console.log(`Visit count: ${session.visitCount}`);
+        console.log(`First seen: ${new Date(session.firstSeen).toLocaleString()}`);
+        console.log('━'.repeat(60) + '\n');
+        
+    } catch (err) {
+        if (err.response?.status === 404) {
+            console.log('❌ Session not found');
+        } else {
+            console.log('❌ Failed to get session details:', err.response?.data?.error || err.message);
+        }
+    }
+};
+
+// Logout a specific session
+const logoutSession = async (sessionId) => {
+    if (!accessToken) {
+        console.log('❌ You need to login first');
+        return;
+    }
+    
+    console.log(`🚪 Logging out session: ${sessionId}...`);
+    
+    try {
+        await axios.delete(`${BASE_URL}/sessions/${sessionId}`, {
+            headers: { Authorization: `Bearer ${accessToken}` }
+        });
+        console.log('✅ Session terminated successfully');
+        
+        await listSessions();
+    } catch (err) {
+        if (err.response?.status === 400) {
+            console.log('❌ Cannot terminate current session. Use /logout instead.');
+        } else {
+            console.log('❌ Failed to terminate session:', err.response?.data?.error || err.message);
+        }
+    }
+};
+
+// Logout from all other devices
+const logoutAllOtherDevices = async () => {
+    if (!accessToken) {
+        console.log('❌ You need to login first');
+        return;
+    }
+    
+    console.log('🚪 Logging out from all other devices...');
+    
+    try {
+        const response = await axios.post(`${BASE_URL}/sessions/logout-all`, {}, {
+            headers: { Authorization: `Bearer ${accessToken}` }
+        });
+        
+        console.log(`✅ ${response.data.message}`);
+        
+        await listSessions();
+    } catch (err) {
+        console.log('❌ Failed to logout other devices:', err.response?.data?.error || err.message);
+    }
+};
+
+// Show personal chats
 const showPersonalChats = () => {
     console.log('\n=== Available Users for Personal Chats ===');
     availablePersonalChats.forEach((user, index) => {
@@ -627,13 +812,13 @@ const showPersonalChats = () => {
     });
 };
 
+// Start personal chat
 const startPersonalChat = (userId) => {
-    // Check if user exists in available chats
     const user = availablePersonalChats.find(u => u.id === userId);
     
     if (!user) {
         console.log(`\n❌ User with ID "${userId}" not found. Please select from the list.`);
-        showPersonalChats(); // Show the menu again
+        showPersonalChats();
         return;
     }
 
@@ -659,6 +844,7 @@ const startPersonalChat = (userId) => {
     }
 };
 
+// Show groups
 const showGroups = () => {
     console.log('\n=== Available Group Chats ===');
     availableGroups.forEach((group, index) => {
@@ -681,6 +867,7 @@ const showGroups = () => {
     });
 };
 
+// Join group chat
 const joinGroupChat = (groupId) => {
     const group = availableGroups.find(g => g.id === groupId) || { name: groupId };
 
@@ -707,15 +894,43 @@ const joinGroupChat = (groupId) => {
     }
 };
 
+// Enter chat mode
 const enterChat = () => {
     inChat = true;
     rl.setPrompt(`${currentUser.username}@${currentRoom}> `);
+    rl.prompt();
 };
 
+// Trust a device
+const trustDevice = async (sessionId) => {
+    if (!accessToken) {
+        console.log('❌ You need to login first');
+        return;
+    }
+    
+    console.log(`🔐 Marking device as trusted: ${sessionId}...`);
+    
+    try {
+        await axios.post(`${BASE_URL}/sessions/${sessionId}/trust`, {}, {
+            headers: { Authorization: `Bearer ${accessToken}` }
+        });
+        console.log('✅ Device marked as trusted');
+        
+        await listSessions();
+    } catch (err) {
+        console.log('❌ Failed to trust device:', err.response?.data?.error || err.message);
+    }
+};
+
+// Verify token
 const verifyToken = async () => {
     try {
-        // Try with accessToken first, fall back to legacy token
         const tokenToVerify = accessToken || token;
+        
+        if (!tokenToVerify) {
+            console.log('❌ No token available');
+            return;
+        }
         
         const response = await axios.post(`${BASE_URL}/verify`, {}, {
             headers: { Authorization: `Bearer ${tokenToVerify}` }
@@ -723,44 +938,146 @@ const verifyToken = async () => {
         console.log('✅ Token is valid!');
         console.log('User:', response.data.user);
         
-        // If legacy token was used and it worked, we're good
-        // If access token was used, it's also good
     } catch (err) {
         console.log('❌ Token is invalid or expired');
         
-        // Try to refresh if we have refresh token
         if (refreshToken) {
             console.log('🔄 Attempting to refresh token...');
-            await refreshAccessToken();
+            const success = await refreshAccessToken();
+            if (success) {
+                console.log('✅ Please try your command again');
+            }
         }
+    }
+};
+
+// FIXED: Cleanup old sessions
+const cleanupOldSessions = async () => {
+    if (!accessToken) {
+        console.log('❌ You need to login first');
+        return;
+    }
+    
+    console.log('🧹 Cleaning up old sessions...');
+    
+    try {
+        const response = await axios.post(`${BASE_URL}/sessions/cleanup`, {}, {
+            headers: { Authorization: `Bearer ${accessToken}` }
+        });
+        
+        console.log(`✅ ${response.data.message}`);
+        await listSessions();
+    } catch (err) {
+        console.log('❌ Failed to cleanup sessions:', err.response?.data?.error || err.message);
+    }
+};
+
+// FIXED: Cleanup all sessions
+const cleanupAllSessions = async () => {
+    if (!accessToken) {
+        console.log('❌ You need to login first');
+        return;
+    }
+    
+    console.log('🧹 Cleaning up ALL sessions...');
+    
+    try {
+        const response = await axios.post(`${BASE_URL}/sessions/cleanup-all`, {}, {
+            headers: { Authorization: `Bearer ${accessToken}` }
+        });
+        
+        console.log(`✅ ${response.data.message}`);
+        await listSessions();
+    } catch (err) {
+        console.log('❌ Failed to cleanup sessions:', err.response?.data?.error || err.message);
     }
 };
 
 const refreshAccessToken = async () => {
     try {
+        console.log('🔄 Attempting to refresh token...');
+        
         const response = await axios.post(`${BASE_URL}/refresh`, {
             refreshToken: refreshToken
         });
         
         accessToken = response.data.accessToken;
-        refreshToken = response.data.refreshToken; // New refresh token (if rotated)
+        if (response.data.refreshToken) {
+            refreshToken = response.data.refreshToken;
+        }
         
         console.log('✅ Token refreshed successfully!');
+        console.log('New access token:', accessToken.substring(0, 20) + '...');
         return true;
     } catch (err) {
         console.log('❌ Failed to refresh token:', err.response?.data?.error || err.message);
+        
+        if (err.response?.status === 401) {
+            console.log('⚠️ Session expired. Please login again.');
+            cleanup();
+            menu();
+        }
         return false;
     }
 };
 
+const setupTokenRefresh = () => {
+    if (refreshInterval) {
+        clearInterval(refreshInterval);
+    }
+    
+    refreshInterval = setInterval(async () => {
+        if (refreshToken) {
+            console.log('\n🔄 Checking token status...');
+            
+            const tokenExpired = await isTokenExpired();
+            
+            if (tokenExpired) {
+                console.log('🔄 Token expired or about to expire, refreshing...');
+                await refreshAccessToken();
+            } else {
+                console.log('✅ Token still valid');
+            }
+        }
+    }, 5 * 60 * 1000);
+};
+
+const isTokenExpired = () => {
+    if (!accessToken) return true;
+    
+    try {
+        const base64Url = accessToken.split('.')[1];
+        const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+        const payload = JSON.parse(atob(base64));
+        
+        const expiryTime = payload.exp * 1000;
+        const currentTime = Date.now();
+        const timeLeft = expiryTime - currentTime;
+        
+        console.log(`⏱️ Token expires in ${Math.round(timeLeft / 60000)} minutes`);
+        
+        return timeLeft < 5 * 60 * 1000;
+    } catch (err) {
+        console.log('⚠️ Could not decode token');
+        return true;
+    }
+};
+
+// Connect to WebSocket
 const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) => {
     console.log('Connecting to chat server...');
+
+    if (!accessToken) {
+        console.log('❌ No access token available. Please login again.');
+        return;
+    }
 
     socket = io('http://localhost:3000', {
         auth: { token: accessToken }
     });
     
     socket.on('connect', () => {
+        console.log('✅ Connected to chat server');
         
         if (joinSpecific && chatId && chatType) {
             socket.emit('join-chat', {
@@ -770,7 +1087,6 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
             currentChat = { id: chatId, type: chatType };
             currentRoom = `${chatType}:${chatId}`;
         } else {
-            // For general chat, we need to join the room properly
             socket.emit('join-room', currentRoom);
         }
     });
@@ -807,22 +1123,35 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
 
     socket.on('new-message', (data) => {
         if (inChat && data.from !== currentUser.id) {
-            // FIXED: read 'content' instead of 'message'
             printMessage(`💬 [${data.chatType}] ${data.fromUsername}: ${data.content}`);
         }
     });
 
+    socket.on('security-alert', (data) => {
+        console.log('\n' + '🔐'.repeat(20));
+        console.log('🔐 SECURITY ALERT');
+        console.log('🔐'.repeat(20));
+        console.log(data.message);
+        if (data.device) console.log(`Device: ${data.device}`);
+        if (data.location) console.log(`Location: ${data.location}`);
+        console.log('🔐'.repeat(20) + '\n');
+        
+        if (inChat) {
+            rl.prompt();
+        }
+    });
+
     socket.on('rate-limit-status', (status) => {
-      console.log('\n📊 Your Rate Limit Status:');
-      console.log(`Messages: ${status.messages.remaining}/${status.messages.total} remaining`);
-      if (status.messages.resetIn > 0) {
-        console.log(`Messages reset in: ${status.messages.resetIn}s`);
-      }
-      console.log(`Joins: ${status.joins.remaining}/${status.joins.total} remaining`);
-      if (status.penalized) {
-        console.log('⚠️ Your account is temporarily restricted due to rate limit violations');
-      }
-      console.log('');
+        console.log('\n📊 Your Rate Limit Status:');
+        console.log(`Messages: ${status.messages.remaining}/${status.messages.total} remaining`);
+        if (status.messages.resetIn > 0) {
+            console.log(`Messages reset in: ${status.messages.resetIn}s`);
+        }
+        console.log(`Joins: ${status.joins.remaining}/${status.joins.total} remaining`);
+        if (status.penalized) {
+            console.log('⚠️ Your account is temporarily restricted due to rate limit violations');
+        }
+        console.log('');
     });
     
     socket.on('rate-limit-info', (info) => {
@@ -831,14 +1160,12 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
 
     socket.on('room-message', (data) => {
         if (inChat && data.from !== currentUser.id) {
-            // FIXED: read 'content' instead of 'message'
             printMessage(`💬 [#${data.roomId}] ${data.fromUsername}: ${data.content}`);
         }
     });
 
     socket.on('private-message', (data) => {
         if (inChat && data.from !== currentUser.id) {
-            // FIXED: read 'content' instead of 'message'
             printMessage(`📨 [Private from ${data.fromUsername}]: ${data.content}`);
         }
     });
@@ -874,15 +1201,15 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     });
 
     socket.on('error', (data) => {
-    if (data.code === 'RATE_LIMITED') {
-        printMessage(`⏱️ ${data.message}`);
-        if (data.retryAfter) {
-            printMessage(`Please wait ${data.retryAfter} seconds before trying again.`);
+        if (data.code === 'RATE_LIMITED') {
+            printMessage(`⏱️ ${data.message}`);
+            if (data.retryAfter) {
+                printMessage(`Please wait ${data.retryAfter} seconds before trying again.`);
+            }
+        } else if (inChat) {
+            printMessage(`❌ Error: ${data.message}`);
         }
-    } else if (inChat) {
-        printMessage(`❌ Error: ${data.message}`);
-    }
-});
+    });
 
     socket.on('disconnect', () => {
         console.log('\n❌ Disconnected from server');
@@ -895,12 +1222,12 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     });
 };
 
-// Handles input globally once connected
+// Handle input in chat
 rl.on('line', async (input) => {
     if (!socket || !socket.connected || !inChat) return;
 
     if (input.startsWith('/')) {
-        handleCommand(input);
+        await handleCommand(input);
     } else if (input.trim()) {
         if (currentChat.type === 'personal' || currentChat.type === 'group') {
             socket.emit('send-message', {
@@ -910,8 +1237,6 @@ rl.on('line', async (input) => {
             });
             rl.prompt();
         } else {
-            // For general chat, use room-message
-            // FIXED: emit as 'content' instead of 'message'
             socket.emit('room-message', {
                 roomId: currentRoom,
                 content: input.trim()
@@ -921,63 +1246,89 @@ rl.on('line', async (input) => {
     }
 });
 
+// Logout function
 const logout = async () => {
     console.log('🚪 Logging out...');
     
     try {
-        // Use accessToken for authentication
         if (accessToken) {
-            await axios.post(`${BASE_URL}/logout`, {}, {
-                headers: { Authorization: `Bearer ${accessToken}` }
-            });
-            console.log('✅ Server session terminated');
+            try {
+                await axios.post(`${BASE_URL}/logout`, {}, {
+                    headers: { Authorization: `Bearer ${accessToken}` }
+                });
+                console.log('✅ Server session terminated');
+            } catch (err) {
+                if (err.response?.status === 401) {
+                    console.log('⚠️ Token already expired, cleaning up locally...');
+                } else {
+                    console.log('⚠️ Error during server logout:', err.response?.data?.error || err.message);
+                }
+            }
         }
-    } catch (err) {
-        console.log('⚠️ Error during server logout:', err.response?.data?.error || err.message);
     } finally {
-        // Disconnect WebSocket
-        if (socket) {
-            socket.disconnect();
-        }
-        
-        // Clear ALL tokens
-        token = null;
-        accessToken = null;
-        refreshToken = null;
-        sessionId = null;
-        currentUser = null;
-        currentChat = { id: 'general', type: 'room' };
-        currentRoom = 'general';
-        inChat = false;
-        
+        cleanup();
         console.log('✅ Logged out successfully!');
         menu();
     }
 };
 
+// Cleanup function
+const cleanup = () => {
+    if (socket) {
+        socket.disconnect();
+    }
+    if (refreshInterval) {
+        clearInterval(refreshInterval);
+        refreshInterval = null;
+    }
+    
+    token = null;
+    accessToken = null;
+    refreshToken = null;
+    sessionId = null;
+    currentUser = null;
+    currentChat = { id: 'general', type: 'room' };
+    currentRoom = 'general';
+    inChat = false;
+};
+
+// Exit to menu
 const exitToMenu = () => {
     console.log('\n🔙 Returning to main menu...');
     inChat = false;
     showAuthenticatedMenu();
 };
 
-const handleCommand = (command) => {
+// Handle commands
+const handleCommand = async (command) => {
     const parts = command.split(' ');
     const cmd = parts[0].toLowerCase();
 
     switch (cmd) {
         case '/help':
-            console.log('\n📋 Available commands:');
-            console.log('  /help        - Show this help');
-            console.log('  /exit        - Exit to main menu');
-            console.log('  /rooms       - List available rooms');
-            console.log('  /join [room] - Join a room');
-            console.log('  /personal    - List personal chats');
-            console.log('  /groups      - List group chats');
-            console.log('  /users       - Show users in current chat');
-            console.log('  /clear       - Clear screen');
-            console.log('  /logout      - Disconnect and logout');
-            console.log('  /quit        - Exit application\n');
+            console.log('\n' + '━'.repeat(60));
+            console.log('📋 AVAILABLE COMMANDS');
+            console.log('━'.repeat(60));
+            console.log('  /help              - Show this help');
+            console.log('  /exit              - Exit to main menu');
+            console.log('  /quit              - Exit application');
+            console.log('\n📱 CHAT COMMANDS:');
+            console.log('  /join [room]       - Join a room');
+            console.log('  /personal          - List personal chats');
+            console.log('  /groups            - List group chats');
+            console.log('  /users             - Show users in current chat');
+            console.log('  /clear             - Clear screen');
+            console.log('\n🔐 SESSION COMMANDS:');
+            console.log('  /devices           - List all active devices');
+            console.log('  /devices details <id> - Show device details');
+            console.log('  /devices trust <id>   - Mark device as trusted');
+            console.log('  /logout <id>       - Logout specific device');
+            console.log('  /logout-other      - Logout all other devices');
+            console.log('  /cleanup           - Clean up old sessions');
+            console.log('  /cleanup-all       - Clean up ALL other sessions');
+            console.log('  /limits            - Show rate limit status');
+            console.log('  /token             - Show token information');
+            console.log('━'.repeat(60) + '\n');
             break;
 
         case '/exit':
@@ -991,6 +1342,9 @@ const handleCommand = (command) => {
                 socket.emit('join-room', currentRoom);
                 console.log(`🚪 Joined room: #${currentRoom}`);
                 rl.setPrompt(`${currentUser.username}@${currentRoom}> `);
+                rl.prompt();
+            } else {
+                console.log('❌ Please specify a room. Usage: /join <roomName>');
             }
             break;
 
@@ -1024,6 +1378,25 @@ const handleCommand = (command) => {
         case '/clear':
             console.clear();
             break;
+        
+        case '/devices':
+        case '/sessions':
+            if (parts.length > 1 && parts[1] === 'details') {
+                if (parts[2]) {
+                    await showSessionDetails(parts[2]);
+                } else {
+                    console.log('❌ Please provide a session ID. Usage: /devices details <sessionId>');
+                }
+            } else if (parts.length > 1 && parts[1] === 'trust') {
+                if (parts[2]) {
+                    await trustDevice(parts[2]);
+                } else {
+                    console.log('❌ Please provide a session ID. Usage: /devices trust <sessionId>');
+                }
+            } else {
+                await listSessions();
+            }
+            break;
 
         case '/limits':
             console.log('\n⏱️ Rate Limits:');
@@ -1033,16 +1406,72 @@ const handleCommand = (command) => {
             console.log('  • Login attempts: 5 per 15 minutes');
             console.log('  • Registration: 3 per hour\n');
             if (socket && socket.connected) {
-              socket.emit('get-rate-limit-status');
+                socket.emit('get-rate-limit-status');
             }
             break;
 
         case '/logout':
-            logout();
+            if (parts.length > 1) {
+                await logoutSession(parts[1]);
+            } else {
+                await logout();
+            }
+            break;
+
+        case '/logout-other':
+            await logoutAllOtherDevices();
+            break;
+
+        case '/trust':
+            if (parts.length > 1) {
+                await trustDevice(parts[1]);
+            } else {
+                console.log('❌ Please provide a session ID. Usage: /trust <sessionId>');
+            }
+            break;
+        
+        case '/cleanup':
+            await cleanupOldSessions();
+            break;
+
+        case '/cleanup-all':
+            await cleanupAllSessions();
+            break;
+        
+        case '/token':
+            if (!accessToken) {
+                console.log('❌ No token available');
+                return;
+            }
+
+            try {
+                const base64Url = accessToken.split('.')[1];
+                const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+                const payload = JSON.parse(atob(base64));
+
+                const expiryTime = new Date(payload.exp * 1000);
+                const currentTime = new Date();
+                const timeLeft = Math.round((expiryTime - currentTime) / 60000);
+
+                console.log('\n🔐 TOKEN INFORMATION');
+                console.log('━'.repeat(40));
+                console.log(`User ID: ${payload.userId}`);
+                console.log(`Session ID: ${payload.sessionId}`);
+                console.log(`Token type: ${payload.type}`);
+                console.log(`Issued at: ${new Date(payload.iat * 1000).toLocaleString()}`);
+                console.log(`Expires at: ${expiryTime.toLocaleString()}`);
+                console.log(`Time left: ${timeLeft} minutes`);
+                console.log(`Status: ${timeLeft < 5 ? '⚠️ Expiring soon' : '✅ Valid'}`);
+                console.log('━'.repeat(40) + '\n');
+
+            } catch (err) {
+                console.log('❌ Could not decode token');
+            }
             break;
 
         case '/quit':
             console.log('👋 Goodbye!');
+            cleanup();
             process.exit(0);
 
         default:
@@ -1050,8 +1479,25 @@ const handleCommand = (command) => {
     }
 };
 
+// Start the application
 console.log('Welcome to Terminal Chat!');
-menu();// src/server.js
+console.log('🔍 Checking server connection...');
+
+checkServerHealth().then(isHealthy => {
+    if (isHealthy) {
+        console.log('✅ Server is running');
+    } else {
+        console.log('❌ Server is not reachable. Make sure the server is running on port 3000.');
+    }
+    menu();
+});
+
+// Handle exit
+process.on('SIGINT', () => {
+    console.log('\n\n👋 Goodbye!');
+    cleanup();
+    process.exit(0);
+});// src/server.js
 import http from 'http';
 import app from './app.js';
 import db from './config/db.js';
@@ -2767,7 +3213,171 @@ ${icon} ${name}${current}
   }
 }
 
-export default new DeviceUtils();// src/utils/geo.utils.js
+export default new DeviceUtils();import FingerprintJS from '@fingerprintjs/fingerprintjs';
+
+class FingerprintUtils {
+  constructor()
+  {
+    this.fpPromise = null;
+  }
+
+  async init()
+  {
+    if (!this.fpPromise) {
+      this.fpPromise = FingerprintJS.load();
+    }
+    return this.fpPromise;
+  }
+
+  async generateBrowserFingerprint()
+  {
+    try {
+      const fp = await this.init();
+      const result = await fp.get();
+
+      return {
+        visitorId: result.visitorId,
+        components: result.components
+      };
+    } catch (error) {
+      console.error('Error generating fingerprint:', error);
+      return null;
+    }
+  }
+
+  generateServerFingerprint(req)
+  {
+    const components = {
+      userAgent: req.headers['user-agent'] || 'unknown',
+      acceptLanguage: req.headers['accept-language'] || 'unknown',
+      acceptEncoding: req.headers['accept-encoding'] || 'unknown',
+      secChUa: req.headers['sec-ch-ua'] || 'unknown',
+      
+      ip: this.getClientIp(req),
+      
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      
+      platform: req.headers['sec-ch-ua-platform'] || 'unknown',
+      mobile: req.headers['sec-ch-ua-mobile'] || 'unknown',
+    };
+    const fingerprint = this.hashData(components);
+    
+    return {
+      fingerprint,
+      components,
+      confidence: this.calculateConfidence(components)
+    };
+  }
+
+  async combineFingerprints(clientFingerprint, serverFingerprint)
+  {
+    const combined = {
+      clientId: clientFingerprint?.visitorId,
+      serverId: serverFingerprint?.fingerprint,
+      
+      finalId: clientFingerprint?.visitorId || serverFingerprint?.fingerprint,
+      confidence: this.calculateCombinedConfidence(clientFingerprint, serverFingerprint)
+    };
+
+    return combined;
+  }
+
+
+  calculateConfidence(components)
+  {
+    let score = 0;
+    
+    // User agent is always available
+    if (components.userAgent !== 'unknown') score += 20;
+    
+    // IP address is reliable
+    if (components.ip !== 'unknown') score += 30;
+    
+    // Accept language is usually present
+    if (components.acceptLanguage !== 'unknown') score += 15;
+    
+    // Modern browsers send these
+    if (components.secChUa !== 'unknown') score += 20;
+    if (components.platform !== 'unknown') score += 15;
+    
+    return Math.min(score, 100);
+  }
+
+  calculateCombinedConfidence(client, server)
+  {
+    let score = 0;
+    if (client) score += 50;
+    if (server) score += 30;
+    
+    if (client?.visitorId === server?.fingerprint) {
+      score += 20;
+    }
+
+    return Math.min(score, 100);
+  }
+
+  hashData(data)
+  {
+    const str = JSON.stringify(data);
+    let hash = 0;
+
+    for(let i = 0; i < str.length; i++) {
+      const char = str.charCodeAt(i);
+      hash = ((hash << 5) - hash) + char;
+      hash = hash & hash; //convert to 32 bit integer
+    }
+
+    return Math.abs(hash).toString(36);
+  }
+
+  getClientIp(req)
+  {
+    return req.headers['x-forwarded-for']?.split(',')[0] ||
+           req.connection?.remoteAddress ||
+           req.socket?.remoteAddress ||
+           req.ip ||
+           'unknown';
+  }
+
+  async isDeviceRecognized(userId, fingerprint, userRepository)
+  {
+    const user = await userRepository.findById(userId);
+
+    if (!user || !user.knownDevices) {
+      return false;
+    }
+
+    return user.knownDevices.some(device =>
+      device.fingerprint === fingerprint && device.isTrusted
+    );
+  }
+
+   calculateTrustScore(deviceHistory) {
+    if (!deviceHistory || deviceHistory.length === 0) {
+      return 0; // New device
+    }
+    
+    let score = 0;
+    
+    // More visits = more trust
+    score += Math.min(deviceHistory.length * 10, 50);
+    
+    // Recent activity increases trust
+    const lastSeen = new Date(deviceHistory[0].lastSeen);
+    const daysSinceLastSeen = Math.floor((Date.now() - lastSeen) / (1000 * 60 * 60 * 24));
+    
+    if (daysSinceLastSeen < 7) score += 20;
+    else if (daysSinceLastSeen < 30) score += 10;
+    
+    // Successful logins increase trust
+    const successCount = deviceHistory.filter(h => h.success).length;
+    score += Math.min(successCount * 5, 30);
+    
+    return Math.min(score, 100);
+  }
+}
+
+export default new FingerprintUtils();// src/utils/geo.utils.js
 import geoip from 'geoip-lite';
 
 class GeoUtils {
@@ -2941,7 +3551,8 @@ class TokenUtils
   }
 }
 
-export default new TokenUtils();import authService from './auth.service.js';
+export default new TokenUtils();// src/modules/auth/auth.controller.js
+import authService from './auth.service.js';
 
 export const register = async (req, res) => {
   try {
@@ -2979,7 +3590,6 @@ export const register = async (req, res) => {
     });
   } catch (err) {
     console.error('❌ Registration error:', err.message);
-    // Send the actual error message
     res.status(400).json({ 
       error: err.message || 'Registration failed' 
     });
@@ -3049,7 +3659,6 @@ export const verify = async (req, res) => {
   }
 };
 
-// NEW ENDPOINT: Refresh access token
 export const refresh = async (req, res) => {
   try {
     // Get refresh token from body or cookie
@@ -3081,7 +3690,6 @@ export const refresh = async (req, res) => {
   }
 };
 
-// NEW ENDPOINT: Logout current device
 export const logout = async (req, res) => {
   try {
     // Get session ID from the request (set by requireAuth middleware)
@@ -3102,7 +3710,6 @@ export const logout = async (req, res) => {
   }
 };
 
-// NEW ENDPOINT: Logout from all devices
 export const logoutAll = async (req, res) => {
   try {
     const userId = req.user?.id;
@@ -3126,28 +3733,25 @@ export const logoutAll = async (req, res) => {
   }
 };
 
-// NEW ENDPOINT: Get all active sessions for the user
+// UPDATED: Get all active sessions with details
 export const getSessions = async (req, res) => {
   try {
     const userId = req.user.id;
     const currentSessionId = req.session.sessionId;
 
-    const sessions = await authService.getUserSessions(userId, currentSessionId);
+    // Use the new detailed method
+    const sessionsData = await authService.getUserSessionsWithDetails(userId, currentSessionId);
 
     res.json({
       success: true,
-      data: {
-        sessions,
-        total: sessions.length,
-        currentSession: currentSessionId
-      }
+      data: sessionsData
     });
   } catch (err) {
+    console.error('❌ Error in getSessions:', err);
     res.status(500).json({ error: err.message });
   }
 };
 
-// NEW ENDPOINT: Get current session details
 export const getCurrentSession = async (req, res) => {
   try {
     res.json({
@@ -3165,7 +3769,6 @@ export const getCurrentSession = async (req, res) => {
   }
 };
 
-// NEW ENDPOINT: Terminate a specific session
 export const terminateSession = async (req, res) => {
   try {
     const { sessionId } = req.params;
@@ -3229,7 +3832,7 @@ class AuthService
       };
     } catch (error) {
       console.error('❌ Registration service error:', error.message);
-      throw error; // Pass the error up to controller
+      throw error;
     }
   }
 
@@ -3364,6 +3967,20 @@ class AuthService
       return sessionsWithCurrent;
     } catch (error) {
       console.error('❌ Failed to get user sessions:', error);
+      throw error;
+    }
+  }
+
+  // NEW: Get sessions with detailed formatting
+  async getUserSessionsWithDetails(userId, currentSessionId)
+  {
+    try {
+      console.log('📋 Getting detailed sessions for user:', userId);
+      const sessionsData = await sessionService.getUserSessionsWithDetails(userId, currentSessionId);
+      console.log(`✅ Found ${sessionsData.total} active sessions with details`);
+      return sessionsData;
+    } catch (error) {
+      console.error('❌ Failed to get detailed user sessions:', error);
       throw error;
     }
   }
@@ -3659,32 +4276,115 @@ class RoomRepository {
     }
 }
 
-export default new RoomRepository();import sessionService from './session.service.js';
+export default new RoomRepository();// src/modules/sessions/session.controller.js
+import sessionService from './session.service.js';
+import userRepository from '../user/user.repository.js'; // ADD THIS IMPORT
+import sessionRepository from './session.repository.js'; // ADD THIS IMPORT
 
 export const getSessions = async (req, res) => {
   try {
     const userId = req.user.id;
     const currentSessionId = req.session.sessionId;
     
-    const sessions = await sessionService.getUserSessions(userId);
-    
-    // Mark current session
-    const sessionsWithCurrent = sessions.map(s => ({
-      ...s,
-      isCurrent: s.sessionId === currentSessionId
-    }));
+    const sessionsData = await sessionService.getUserSessionsWithDetails(
+      userId, 
+      currentSessionId
+    );
 
     res.json({
       success: true,
-      data: {
-        sessions: sessionsWithCurrent,
-        total: sessionsWithCurrent.length,
-        currentSession: currentSessionId
-      }
+      data: sessionsData
     });
   } catch (error) {
+    console.error('Error in getSessions:', error);
+    res.status(500).json({ 
+      error: 'Failed to get sessions',
+      message: error.message 
+    });
+  }
+};
+
+// FIXED: Get session by ID
+export const getSessionById = async (req, res) => {
+  try {
+    const { sessionId } = req.params;
+    const userId = req.user.id;
+    
+    const session = await sessionService.getSessionById(sessionId, userId);
+    
+    if (!session) {
+      return res.status(404).json({ error: 'Session not found' });
+    }
+    
+    // Format session for display
+    const location = session.location || { country: 'Unknown', city: 'Unknown', countryCode: 'XX' };
+    
+    const formattedSession = {
+      sessionId: session.sessionId,
+      device: {
+        icon: session.deviceInfo?.type === 'mobile' ? '📱' : 
+              session.deviceInfo?.type === 'tablet' ? '📟' : '🖥️',
+        name: `${session.deviceInfo?.os || 'Unknown'} · ${session.deviceInfo?.browser || 'Unknown'}`,
+        fullOs: `${session.deviceInfo?.os || 'Unknown'} ${session.deviceInfo?.osVersion || ''}`.trim(),
+        fullBrowser: `${session.deviceInfo?.browser || 'Unknown'} ${session.deviceInfo?.browserVersion || ''}`.trim()
+      },
+      location: {
+        formatted: location.city === 'Localhost' ? 'Local Development' : `${location.city}, ${location.country}`,
+        flag: location.countryCode === 'LO' ? '🏳️' : String.fromCodePoint(...location.countryCode.toUpperCase().split('').map(c => 127397 + c.charCodeAt())),
+        country: location.country,
+        city: location.city
+      },
+      ipAddress: session.ipAddress,
+      loggedInAt: session.createdAt,
+      lastActive: session.lastActive,
+      loggedInAgo: timeAgo(session.createdAt),
+      lastActiveAgo: timeAgo(session.lastActive),
+      expiresIn: timeUntil(session.expiresAt),
+      isTrusted: session.isTrusted || false,
+      visitCount: session.visitCount || 1,
+      firstSeen: session.firstSeen || session.createdAt
+    };
+    
+    res.json({
+      success: true,
+      data: formattedSession
+    });
+  } catch (error) {
+    console.error('Error in getSessionById:', error);
     res.status(500).json({ error: error.message });
   }
+};
+
+// Helper functions for time formatting
+const timeAgo = (date) => {
+  const seconds = Math.floor((new Date() - new Date(date)) / 1000);
+  
+  const intervals = {
+    year: 31536000, month: 2592000, week: 604800,
+    day: 86400, hour: 3600, minute: 60, second: 1
+  };
+  
+  for (const [unit, secondsInUnit] of Object.entries(intervals)) {
+    const interval = Math.floor(seconds / secondsInUnit);
+    if (interval >= 1) {
+      return interval === 1 ? `1 ${unit} ago` : `${interval} ${unit}s ago`;
+    }
+  }
+  return 'just now';
+};
+
+const timeUntil = (date) => {
+  const seconds = Math.floor((new Date(date) - new Date()) / 1000);
+  if (seconds < 0) return 'expired';
+  
+  const intervals = { day: 86400, hour: 3600, minute: 60 };
+  for (const [unit, secondsInUnit] of Object.entries(intervals)) {
+    const interval = Math.floor(seconds / secondsInUnit);
+    if (interval >= 1) {
+      return interval === 1 ? `in 1 ${unit}` : `in ${interval} ${unit}s`;
+    }
+  }
+  return 'in less than a minute';
 };
 
 export const terminateSession = async (req, res) => {
@@ -3693,7 +4393,6 @@ export const terminateSession = async (req, res) => {
     const userId = req.user.id;
     const currentSessionId = req.session.sessionId;
 
-    // Prevent terminating current session
     if (sessionId === currentSessionId) {
       return res.status(400).json({ 
         error: 'Cannot terminate current session. Use logout instead.' 
@@ -3741,6 +4440,115 @@ export const getCurrentSession = async (req, res) => {
       }
     });
   } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+};
+
+// FIXED: Trust device endpoint
+export const trustDevice = async (req, res) => {
+  try {
+    const { sessionId } = req.params;
+    const userId = req.user.id;
+    
+    // Get session to find fingerprint
+    const session = await sessionService.getSessionById(sessionId, userId);
+    
+    if (!session) {
+      return res.status(404).json({ error: 'Session not found' });
+    }
+    
+    // Mark device as trusted in user record
+    await userRepository.trustDevice(userId, session.fingerprint);
+    
+    // Update session trust status
+    await sessionRepository.updateTrustStatus(sessionId, true);
+    
+    res.json({
+      success: true,
+      message: 'Device marked as trusted'
+    });
+  } catch (error) {
+    console.error('Error trusting device:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+// Get known devices
+export const getKnownDevices = async (req, res) => {
+  try {
+    const userId = req.user.id;
+    
+    const devices = await userRepository.getKnownDevices(userId);
+    
+    const formattedDevices = devices.map(device => ({
+      fingerprint: device.fingerprint,
+      deviceInfo: device.deviceInfo,
+      firstSeen: device.firstSeen,
+      lastSeen: device.lastSeen,
+      visitCount: device.visitCount,
+      isTrusted: device.isTrusted,
+      locations: device.locations?.slice(-5) || []
+    }));
+    
+    res.json({
+      success: true,
+      data: formattedDevices
+    });
+  } catch (error) {
+    console.error('Error getting known devices:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+// FIXED: Clean up old sessions (keep newest 3)
+export const cleanupOldSessions = async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const currentSessionId = req.session.sessionId;
+    
+    const sessions = await sessionRepository.findActiveByUser(userId);
+    
+    const sessionsToKeep = 3;
+    let cleaned = 0;
+    
+    if (sessions.length > sessionsToKeep) {
+      sessions.sort((a, b) => b.lastActive - a.lastActive);
+      const sessionsToDelete = sessions.slice(sessionsToKeep);
+      
+      for (const session of sessionsToDelete) {
+        if (session.sessionId !== currentSessionId) {
+          await sessionRepository.deactivate(session.sessionId);
+          cleaned++;
+        }
+      }
+    }
+    
+    res.json({
+      success: true,
+      message: `Cleaned up ${cleaned} old sessions`,
+      cleaned
+    });
+  } catch (error) {
+    console.error('Error cleaning up sessions:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+// FIXED: Clean up ALL sessions except current
+export const cleanupAllSessions = async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const currentSessionId = req.session.sessionId;
+    
+    const result = await sessionRepository.deactivateAllByUser(userId, currentSessionId);
+    
+    res.json({
+      success: true,
+      message: `Cleaned up ${result} sessions`,
+      cleaned: result
+    });
+  } catch (error) {
+    console.error('Error cleaning up all sessions:', error);
     res.status(500).json({ error: error.message });
   }
 };/*
@@ -4028,6 +4836,43 @@ class SessionRepository
     }
   }
 
+  async updateTrustStatus(sessionId, isTrusted)
+  {
+    try {
+      await this.collection().updateOne(
+        {sessionId},
+        {
+          $set: {
+            isTrusted: isTrusted,
+            trustedAt: isTrusted ? new Date() : null
+          }
+        }
+      );
+    } catch (error) {
+      console.error('Error updating trust status:', error);
+      return false;
+    }
+  }
+
+  // In your session.repository.js
+  async deleteOldInactiveSessions(daysOld = 30) {
+    try {
+      const cutoffDate = new Date();
+      cutoffDate.setDate(cutoffDate.getDate() - daysOld);
+      
+      const result = await this.collection().deleteMany({
+        isActive: false,
+        lastActive: { $lt: cutoffDate }
+      });
+      
+      console.log(`✅ Deleted ${result.deletedCount} old inactive sessions`);
+      return result.deletedCount;
+    } catch (error) {
+      console.error('Error deleting old sessions:', error);
+      return 0;
+    }
+  }
+
   async updateTokens(sessionId, newAccessToken, newRefreshToken)
   {
     try {
@@ -4085,8 +4930,10 @@ class SessionRepository
 
 export default new SessionRepository();// src/modules/sessions/session.service.js
 import sessionRepository from './session.repository.js';
+import userRepository from '../user/user.repository.js'; // ADD THIS IMPORT
 import tokenUtils from '../../utils/token.utils.js';
 import geoUtils from '../../utils/geo.utils.js';
+import fingerprintUtils from '../../utils/fingerprint.utils.js';
 import deviceUtils from '../../utils/device.utils.js';
 import authConfig from '../../config/auth.config.js';
 import { ObjectId } from 'mongodb';
@@ -4107,19 +4954,62 @@ class SessionService {
         throw new Error(`Maximum ${maxConcurrent} concurrent sessions allowed`);
       }
 
+      // Get IP address FIRST (needed for location and fingerprint)
+      const ipAddress = deviceUtils.getClientIp(req);
+      
+      // Get location from IP
+      const location = geoUtils.getLocationFromIP(ipAddress);
+      
+      // Parse device info
+      console.log('Parsing user agent...');
+      const deviceInfo = deviceUtils.parseUserAgent(req.headers['user-agent']);
+      console.log('Device info:', deviceInfo);
+
+      // Generate server fingerprint
+      const fingerprint = fingerprintUtils.generateServerFingerprint(req);
+
+      // Get user for device tracking
+      const user = await userRepository.findById(userId);
+      
+      // Check if this is a known device
+      const knownDevice = user?.knownDevices?.find(d => d.fingerprint === fingerprint.fingerprint);
+      
+      const isNewDevice = !knownDevice;
+      const trustScore = fingerprintUtils.calculateTrustScore(knownDevice?.locations || []);
+
+      // If new device, update user's known devices
+      if (isNewDevice) {
+        await userRepository.addKnownDevice(userId, {
+          fingerprint: fingerprint.fingerprint,
+          deviceInfo: deviceInfo,
+          location: {
+            ip: ipAddress,
+            city: location.city,
+            country: location.country
+          }
+        });
+
+        // Send alert for new device
+        if (user?.securitySettings?.alertOnNewDevice) {
+          await this.sendNewDeviceAlert(user, deviceInfo, location);
+        }
+      } else {
+        // Update existing device info
+        await userRepository.updateKnownDevice(userId, fingerprint.fingerprint, {
+          lastSeen: new Date(),
+          location: {
+            ip: ipAddress,
+            city: location.city,
+            country: location.country
+          }
+        });
+      }
+
       // Generate session ID
       const sessionId = tokenUtils.generateSessionId();
       
       // Generate tokens
       const { accessToken, refreshToken } = tokenUtils.generateTokens(userId, sessionId);
-
-      // Parse device info
-      console.log('Parsing user agent...');
-      const deviceInfo = deviceUtils.parseUserAgent(req.headers['user-agent']);
-      console.log('Device info:', deviceInfo);
-      
-      const ipAddress = deviceUtils.getClientIp(req);
-      const fingerprint = deviceUtils.generateFingerprint(req);
 
       // Calculate expiry (7 days default)
       const expiresAt = new Date();
@@ -4134,28 +5024,63 @@ class SessionService {
         refreshToken,
         deviceInfo,
         ipAddress,
+        location,
         userAgent: req.headers['user-agent'],
-        fingerprint,
+        fingerprint: fingerprint.fingerprint,
+        fingerprintConfidence: fingerprint.confidence,
+        isNewDevice,
+        trustScore,
         expiresAt,
         loginMethod: 'password',
         isActive: true,
         isValid: true,
         createdAt: new Date(),
-        lastActive: new Date()
+        lastActive: new Date(),
+        isTrusted: knownDevice?.isTrusted || false,
+        trustScore: trustScore,
+        firstSeen: knownDevice?.firstSeen || new Date(),
+        visitCount: (knownDevice?.visitCount || 0) + 1
       });
 
-      console.log(`Session created: ${sessionId}`);
+      console.log(`Session created: ${sessionId} (New device: ${isNewDevice})`);
 
       return {
         sessionId: session.sessionId,
         accessToken,
         refreshToken,
         expiresAt,
-        deviceInfo
+        deviceInfo,
+        location,
+        isNewDevice,
+        trustScore
       };
     } catch (error) {
       console.error('Error creating session:', error);
       throw error;
+    }
+  }
+
+  // Send alert for new device
+  async sendNewDeviceAlert(user, deviceInfo, location) {
+    try {
+      console.log('\n' + '🔐'.repeat(20));
+      console.log('🔐 SECURITY ALERT: New Device Login');
+      console.log('🔐'.repeat(20));
+      console.log(`User: ${user.username}`);
+      console.log(`Device: ${deviceUtils.getDeviceSummary(deviceInfo)}`);
+      console.log(`Location: ${location.city}, ${location.country} ${geoUtils.getFlagEmoji(location.countryCode)}`);
+      console.log(`Time: ${new Date().toLocaleString()}`);
+      console.log(`IP: ${location.ip || 'Unknown'}`);
+      console.log('🔐'.repeat(20) + '\n');
+      
+      // Here you would integrate with email/SMS/push notification service
+      // await emailService.sendNewDeviceAlert(user.email, deviceInfo, location);
+      // await notificationService.sendPushNotification(user.id, {
+      //   title: 'New Device Login',
+      //   body: `New login from ${deviceInfo.fullBrowser} in ${location.city}`
+      // });
+    } catch (error) {
+      console.error('Error sending new device alert:', error);
     }
   }
 
@@ -4251,7 +5176,85 @@ class SessionService {
     }
   }
 
-  // Get all active sessions for a user
+  // Get all active sessions for a user with formatted details
+  async getUserSessionsWithDetails(userId, currentSessionId) {
+    try {
+      console.log('📋 Getting sessions with details for user:', userId);
+      
+      const sessions = await sessionRepository.findActiveByUserWithDetails(userId);
+      
+      // Format each session for display
+      const formattedSessions = sessions.map(session => {
+        const isCurrent = session.sessionId === currentSessionId;
+        const location = session.location || { country: 'Unknown', city: 'Unknown', countryCode: 'XX' };
+        
+        // Calculate relative times
+        const loggedInAgo = this.timeAgo(session.createdAt);
+        const lastActiveAgo = this.timeAgo(session.lastActive);
+        const expiresIn = this.timeUntil(session.expiresAt);
+        
+        return {
+          sessionId: session.sessionId,
+          isCurrent,
+          
+          // Device info
+          device: {
+            type: session.deviceInfo?.type || 'unknown',
+            icon: deviceUtils.getDeviceIcon(session.deviceInfo || {}),
+            name: deviceUtils.formatDeviceName(session.deviceInfo || {}),
+            os: session.deviceInfo?.os || 'unknown',
+            osVersion: session.deviceInfo?.osVersion,
+            browser: session.deviceInfo?.browser || 'unknown',
+            browserVersion: session.deviceInfo?.browserVersion,
+            model: session.deviceInfo?.model,
+            fullOs: session.deviceInfo?.fullOs,
+            fullBrowser: session.deviceInfo?.fullBrowser
+          },
+          
+          // Location info
+          location: {
+            country: location.country,
+            city: location.city,
+            flag: geoUtils.getFlagEmoji(location.countryCode),
+            formatted: geoUtils.formatLocation(location),
+            timezone: location.timezone,
+          },
+          
+          // Timing
+          loggedInAt: session.createdAt,
+          lastActive: session.lastActive,
+          expiresAt: session.expiresAt,
+          
+          // Relative times (for display)
+          loggedInAgo,
+          lastActiveAgo,
+          expiresIn,
+          
+          // Status
+          isTrusted: session.isTrusted || false,
+          ipAddress: session.ipAddress,
+          visitCount: session.visitCount || 1,
+          firstSeen: session.firstSeen,
+          
+          // Fingerprint info
+          fingerprint: session.fingerprint,
+          isNewDevice: session.isNewDevice,
+          trustScore: session.trustScore
+        };
+      });
+      
+      return {
+        sessions: formattedSessions,
+        total: formattedSessions.length,
+        currentSession: currentSessionId
+      };
+    } catch (error) {
+      console.error('Error getting user sessions:', error);
+      throw error;
+    }
+  }
+
+  // Get basic user sessions (for backward compatibility)
   async getUserSessions(userId) {
     try {
       const sessions = await sessionRepository.findActiveByUser(userId);
@@ -4263,11 +5266,34 @@ class SessionService {
         ipAddress: s.ipAddress,
         createdAt: s.createdAt,
         lastActive: s.lastActive,
-        expiresAt: s.expiresAt
+        expiresAt: s.expiresAt,
+        isTrusted: s.isTrusted,
+        fingerprint: s.fingerprint
       }));
     } catch (error) {
       console.error('Error getting user sessions:', error);
       return [];
+    }
+  }
+
+  // Get session by ID
+  async getSessionById(sessionId, userId) {
+    try {
+      const session = await sessionRepository.findById(sessionId);
+      
+      if (!session) {
+        return null;
+      }
+
+      // Check if session belongs to user
+      if (session.userId.toString() !== userId.toString()) {
+        return null;
+      }
+
+      return session;
+    } catch (error) {
+      console.error('Error getting session by ID:', error);
+      return null;
     }
   }
 
@@ -4291,12 +5317,85 @@ class SessionService {
       throw error;
     }
   }
+
+  // Helper: Format time ago (e.g., "2 hours ago")
+  timeAgo(date) {
+    const seconds = Math.floor((new Date() - new Date(date)) / 1000);
+    
+    const intervals = {
+      year: 31536000,
+      month: 2592000,
+      week: 604800,
+      day: 86400,
+      hour: 3600,
+      minute: 60,
+      second: 1
+    };
+    
+    for (const [unit, secondsInUnit] of Object.entries(intervals)) {
+      const interval = Math.floor(seconds / secondsInUnit);
+      if (interval >= 1) {
+        return interval === 1 ? `1 ${unit} ago` : `${interval} ${unit}s ago`;
+      }
+    }
+    
+    return 'just now';
+  }
+
+  // Helper: Format time until (e.g., "in 5 days")
+  timeUntil(date) {
+    const seconds = Math.floor((new Date(date) - new Date()) / 1000);
+    
+    if (seconds < 0) return 'expired';
+    
+    const intervals = {
+      day: 86400,
+      hour: 3600,
+      minute: 60
+    };
+    
+    for (const [unit, secondsInUnit] of Object.entries(intervals)) {
+      const interval = Math.floor(seconds / secondsInUnit);
+      if (interval >= 1) {
+        return interval === 1 ? `in 1 ${unit}` : `in ${interval} ${unit}s`;
+      }
+    }
+    
+    return 'in less than a minute';
+  }
 }
 
 export default new SessionService();const UserSchema = {
   username: { type: 'string', required: true, unique: true},
   password: { type: 'string', required: true},
-  createdAt: { type: 'date', default: new Date()}
+  createdAt: { type: 'date', default: new Date()},
+
+  knownDevices : [{
+      fingerprint: { type: 'string', required: true },
+    firstSeen: { type: 'date', default: new Date() },
+    lastSeen: { type: 'date', default: new Date() },
+    visitCount: { type: 'number', default: 1 },
+    isTrusted: { type: 'boolean', default: false },
+    trustedAt: { type: 'date' },
+    deviceInfo: {
+      type: { type: 'string' },
+      os: { type: 'string' },
+      browser: { type: 'string' },
+      model: { type: 'string' }
+    },
+    locations: [{
+      ip: { type: 'string' },
+      city: { type: 'string' },
+      country: { type: 'string' },
+      timestamp: { type: 'date' }
+    }]
+  }],
+
+  securitySettings: {
+    alertOnNewDevice: { type: 'boolean', default: true },
+    require2FAOnNewDevice: { type: 'boolean', default: false },
+    maxTrustedDevices: { type: 'number', default: 10 }
+  }
 };
 
 /* this defines the nature of the data and how it should be, just the data nothing else */
@@ -4501,6 +5600,119 @@ class UserRepository {
             console.error('❌ Database error in getAllUsers:', err);
             throw new Error('Failed to get users');
         }
+    }
+
+    // src/modules/user/user.repository.js
+
+    // Add this method to your UserRepository class
+    async addKnownDevice(userId, deviceData) {
+      try {
+        console.log('📱 Adding known device for user:', userId);
+        
+        const result = await this.getCollection().updateOne(
+          { _id: new ObjectId(userId) },
+          {
+            $push: {
+              knownDevices: {
+                fingerprint: deviceData.fingerprint,
+                deviceInfo: deviceData.deviceInfo,
+                firstSeen: new Date(),
+                lastSeen: new Date(),
+                visitCount: 1,
+                isTrusted: false,
+                locations: [{
+                  ip: deviceData.location.ip,
+                  city: deviceData.location.city,
+                  country: deviceData.location.country,
+                  timestamp: new Date()
+                }]
+              }
+            }
+          }
+        );
+        
+        console.log(`✅ Added known device, modified: ${result.modifiedCount > 0}`);
+        return result.modifiedCount > 0;
+      } catch (error) {
+        console.error('Error adding known device:', error);
+        throw error;
+      }
+    }
+    
+    async updateKnownDevice(userId, fingerprint, updateData) {
+      try {
+        console.log('📱 Updating known device for user:', userId);
+        
+        const result = await this.getCollection().updateOne(
+          { 
+            _id: new ObjectId(userId),
+            'knownDevices.fingerprint': fingerprint
+          },
+          {
+            $set: {
+              'knownDevices.$.lastSeen': new Date()
+            },
+            $inc: {
+              'knownDevices.$.visitCount': 1
+            },
+            $push: {
+              'knownDevices.$.locations': {
+                ip: updateData.location.ip,
+                city: updateData.location.city,
+                country: updateData.location.country,
+                timestamp: new Date()
+              }
+            }
+          }
+        );
+        
+        console.log(`✅ Updated known device, modified: ${result.modifiedCount > 0}`);
+        return result.modifiedCount > 0;
+      } catch (error) {
+        console.error('Error updating known device:', error);
+        throw error;
+      }
+    }
+    
+    async getKnownDevices(userId) {
+      try {
+        console.log('📱 Getting known devices for user:', userId);
+        
+        const user = await this.getCollection().findOne(
+          { _id: new ObjectId(userId) },
+          { projection: { knownDevices: 1 } }
+        );
+        
+        return user?.knownDevices || [];
+      } catch (error) {
+        console.error('Error getting known devices:', error);
+        return [];
+      }
+    }
+    
+    async trustDevice(userId, fingerprint) {
+      try {
+        console.log('🔐 Trusting device for user:', userId);
+        
+        const result = await this.getCollection().updateOne(
+          { 
+            _id: new ObjectId(userId),
+            'knownDevices.fingerprint': fingerprint
+          },
+          {
+            $set: {
+              'knownDevices.$.isTrusted': true,
+              'knownDevices.$.trustedAt': new Date()
+            }
+          }
+        );
+        
+        console.log(`✅ Trusted device, modified: ${result.modifiedCount > 0}`);
+        return result.modifiedCount > 0;
+      } catch (error) {
+        console.error('Error trusting device:', error);
+        throw error;
+      }
     }
 }
 

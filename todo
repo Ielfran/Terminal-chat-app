@@ -1,14 +1,4 @@
-(*****) logout all add garne (later on)
- 
 
-
-
-                                                │
-│  2. 🖥️  Device Fingerprinting                        │
-│     • Identify unique devices                       │
-│     • Detect new/unrecognized devices               │
-│     • Mark trusted devices                           │
-│                                                     │
 │  3. 🚪 Remote Logout                                 │
 │     • Terminate specific sessions                   │
 │     • "Logout from all other devices"               │

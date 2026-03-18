@@ -17,7 +17,7 @@ class TokenUtils
         sessionId,
         type: 'access'
       },
-      authConfig.accessToken.secret,
+      authConfig.accessToken.secret,  // Use config
       {
         expiresIn: authConfig.accessToken.expiresIn,
         algorithm: authConfig.accessToken.algorithm
@@ -30,7 +30,7 @@ class TokenUtils
         sessionId,
         type: 'refresh'
       },
-      authConfig.refreshToken.secret,
+      authConfig.refreshToken.secret,  // Use config
       {
         expiresIn: authConfig.refreshToken.expiresIn,
         algorithm: authConfig.refreshToken.algorithm,
@@ -58,6 +58,17 @@ class TokenUtils
       return decoded;
     } catch (error) {
       throw new Error('Invalid or expired refresh token');
+    }
+  }
+
+  // Add this method for legacy token verification
+  verifyLegacyToken(token)
+  {
+    try {
+      const decoded = jwt.verify(token, authConfig.accessToken.secret);
+      return decoded;
+    } catch (error) {
+      throw new Error('Invalid or expired token');
     }
   }
 

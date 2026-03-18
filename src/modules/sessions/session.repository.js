@@ -236,6 +236,43 @@ class SessionRepository
     }
   }
 
+  async updateTrustStatus(sessionId, isTrusted)
+  {
+    try {
+      await this.collection().updateOne(
+        {sessionId},
+        {
+          $set: {
+            isTrusted: isTrusted,
+            trustedAt: isTrusted ? new Date() : null
+          }
+        }
+      );
+    } catch (error) {
+      console.error('Error updating trust status:', error);
+      return false;
+    }
+  }
+
+  // In your session.repository.js
+  async deleteOldInactiveSessions(daysOld = 30) {
+    try {
+      const cutoffDate = new Date();
+      cutoffDate.setDate(cutoffDate.getDate() - daysOld);
+      
+      const result = await this.collection().deleteMany({
+        isActive: false,
+        lastActive: { $lt: cutoffDate }
+      });
+      
+      console.log(`✅ Deleted ${result.deletedCount} old inactive sessions`);
+      return result.deletedCount;
+    } catch (error) {
+      console.error('Error deleting old sessions:', error);
+      return 0;
+    }
+  }
+
   async updateTokens(sessionId, newAccessToken, newRefreshToken)
   {
     try {

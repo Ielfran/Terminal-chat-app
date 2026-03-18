@@ -1,11 +1,13 @@
 // src/modules/auth/auth.service.js
 import userRepository from '../user/user.repository.js';
 import sessionService from '../sessions/session.service.js';
+import authConfig from '../../config/auth.config.js'; // ADD THIS IMPORT
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'secret-key';
-const JWT_EXPIRES = '24h';
+// Remove these hardcoded values
+// const JWT_SECRET = process.env.JWT_SECRET || 'secret-key';
+// const JWT_EXPIRES = '24h';
 
 class AuthService
 {
@@ -18,7 +20,6 @@ class AuthService
         throw new Error('Username and password are required');
       }
 
-      // Check if user exists
       const existing = await userRepository.findByUsername(username);
       console.log('Existing user check result:', existing ? 'Found' : 'Not found');
 
@@ -27,7 +28,6 @@ class AuthService
         throw new Error('Username already exists');
       }
 
-      // Create user
       console.log('Creating user in repository...');
       const user = await userRepository.createUser({ username, password });
       console.log('✅ User created in repository:', user);
@@ -65,18 +65,17 @@ class AuthService
       console.log('✅ Password verified for user:', username);
       console.log('🔄 Creating session for user:', user._id);
       
-      // Create session for this login
       const session = await sessionService.createSession(user._id, req);
       console.log('✅ Session created successfully');
 
-      // Generate legacy token for backward compatibility
+      // Generate legacy token using the SAME secret as access tokens
       const legacyToken = jwt.sign(
         {
           id: user._id,
           username: user.username
         },
-        JWT_SECRET,
-        { expiresIn: JWT_EXPIRES }
+        authConfig.accessToken.secret,  // USE THE SAME SECRET
+        { expiresIn: '24h' }  // Keep longer expiry for legacy
       );
 
       console.log('✅ Login successful for user:', username);
@@ -103,8 +102,28 @@ class AuthService
     try {
       console.log('🔍 Verifying token...');
       
-      const decoded = jwt.verify(token, JWT_SECRET);
-
+      // First try to verify as access token
+      try {
+        const decoded = jwt.verify(token, authConfig.accessToken.secret);
+        console.log('✅ Token verified as access token');
+        
+        const user = await userRepository.findById(decoded.userId || decoded.id);
+        if (!user) {
+          throw new Error('User no longer exists');
+        }
+        return {
+          id: user._id,
+          userId: user._id,
+          username: user.username,
+          ...decoded
+        };
+      } catch (accessErr) {
+        console.log('Not an access token, trying as legacy...');
+      }
+      
+      // Then try as legacy token (using the same secret)
+      const decoded = jwt.verify(token, authConfig.accessToken.secret);
+      
       const user = await userRepository.findById(decoded.id);
       if (!user) {
         console.log('❌ User no longer exists:', decoded.id);
@@ -112,7 +131,11 @@ class AuthService
       }
 
       console.log('✅ Token verified for user:', decoded.username);
-      return decoded;
+      return {
+        id: user._id,
+        username: user.username,
+        ...decoded
+      };
     } catch (err) {
       console.error('❌ Token verification failed:', err.message);
       throw new Error('Invalid or expired token');
@@ -164,7 +187,6 @@ class AuthService
       console.log('📋 Getting sessions for user:', userId);
       const sessions = await sessionService.getUserSessions(userId);
       
-      // Mark current session
       const sessionsWithCurrent = sessions.map(s => ({
         ...s,
         isCurrent: s.sessionId === currentSessionId
@@ -178,7 +200,6 @@ class AuthService
     }
   }
 
-  // NEW: Get sessions with detailed formatting
   async getUserSessionsWithDetails(userId, currentSessionId)
   {
     try {
