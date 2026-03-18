@@ -33,6 +33,13 @@ app.post('/sessions/:sessionId/trust', requireAuth, sessionController.trustDevic
 app.post('/sessions/cleanup', requireAuth, sessionController.cleanupOldSessions);
 app.post('/sessions/cleanup-all', requireAuth, sessionController.cleanupAllSessions);
 
+app.post('/sessions/:sessionId/force-logout', requireAuth, sessionController.forceLogoutSession);
+app.post('/admin/users/:userId/force-logout-all', requireAuth, sessionController.forceLogoutAllUserSessions);
+
+// Add this alongside your other routes
+app.post('/sessions/logout-all', requireAuth, authController.logoutAll);
+app.post('/logout-all', requireAuth, authController.logoutAll);
+
 app.get('/health', (req, res) => {
     res.json({ 
         status: 'ok', 

@@ -1,13 +1,17 @@
+add the "isAdmin", to this
+
 
 │  3. 🚪 Remote Logout                                 │
 │     • Terminate specific sessions                   │
 │     • "Logout from all other devices"               │
 │     • Force logout suspicious sessions              │
 │                                                     │
+
 │  4. 🔄 Refresh Token Rotation                        │
 │     • New refresh token on each use                 │
 │     • Detect token reuse/theft                      │
 │     • Auto-revoke compromised sessions              │
+
 │                                                     │
 │  5. ⚡ Real-time Session Alerts                      │
 │     • WebSocket notifications on session changes    │

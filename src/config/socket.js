@@ -74,14 +74,17 @@ class SocketServer
   handleConnection(socket)
   {
     console.log(`User connected: ${socket.username} (${socket.userId})`);
-
+    socket.join(`user:${socket.userId}`);
+  
+    socket.join(`session:${socket.sessionId}`);
+    
     this.connectedUsers.set(socket.userId, {
       socketId: socket.id,
       username: socket.username,
       joinedAt: new Date(),
       ip: socket.handshake.address
     });
-
+    
     socket.emit('online-users', this.getOnlineUsers());
 
     this.sendRateLimitStatus(socket);

@@ -213,6 +213,113 @@ class AuthService
     }
   }
 
+  async detectSuspiciousSessions(userId, currentSession) {
+    try {
+      console.log(`🔍 Checking for suspicious sessions for user: ${userId}`);
+      
+      const user = await userRepository.findById(userId);
+      const activeSessions = await sessionRepository.findActiveByUser(userId);
+      
+      const suspiciousSessions = [];
+      
+      for (const session of activeSessions) {
+        // Skip current session
+        if (session.sessionId === currentSession?.sessionId) continue;
+        
+        const reasons = [];
+        
+        // Check 1: Impossible travel (same user, different locations in short time)
+        if (currentSession && session.location?.country !== currentSession.location?.country) {
+          const timeDiff = Math.abs(new Date(session.lastActive) - new Date(currentSession.lastActive)) / (1000 * 60); // minutes
+          
+          if (timeDiff < 60) { // Less than 1 hour between logins from different countries
+            reasons.push(`Impossible travel: ${session.location?.country} and ${currentSession.location?.country} within ${Math.round(timeDiff)} minutes`);
+          }
+        }
+        
+        // Check 2: Old device, new location
+        if (session.visitCount > 5 && session.location?.country !== user.lastKnownLocation?.country) {
+          reasons.push('Known device from new location');
+        }
+        
+        // Check 3: Multiple failed attempts before this session
+        if (session.failedAttempts > 3) {
+          reasons.push(`Multiple failed attempts: ${session.failedAttempts}`);
+        }
+        
+        // Check 4: Unusual user agent
+        const botDetected = deviceUtils.isBot(session.userAgent);
+        if (botDetected) {
+          reasons.push('Bot/crawler detected');
+        }
+        
+        // Check 5: VPN/Proxy detected (if you have that service)
+        if (session.ipType === 'vpn' || session.ipType === 'proxy') {
+          reasons.push('VPN/Proxy detected');
+        }
+        
+        if (reasons.length > 0) {
+          suspiciousSessions.push({
+            sessionId: session.sessionId,
+            deviceInfo: session.deviceInfo,
+            location: session.location,
+            reasons,
+            riskScore: reasons.length * 20 // 20 points per reason
+          });
+          
+          // Auto-force logout high-risk sessions
+          if (reasons.length >= 2) {
+            console.log(`⚠️ Auto-force logging out suspicious session: ${session.sessionId}`);
+            await this.forceLogoutSession(session.sessionId, userId, 'Suspicious activity detected');
+          }
+        }
+      }
+      
+      return suspiciousSessions;
+    } catch (error) {
+      console.error('Error detecting suspicious sessions:', error);
+      return [];
+    }
+  }
+
+
+  async forceLogoutSession(sessionId, userId, reason = 'No reason provided')
+  {
+    try {
+      const session = await sessionRepository.findById(sessionId);
+
+      if (!session) {
+        throw new Error('Session not found');
+      }
+
+      await sessionRepository.deactivate(sessionId);
+
+      console.log(`🔒 Auto force logout: Session ${sessionId} for user ${userId} - Reason: ${reason}`);
+      //notification and all
+      return true;
+    } catch (error) {
+      console.error('Error force logging out session:', error);
+      return false;
+    }
+  }
+
+  async checkForSuspiciousActivity(userId, newSession)
+  {
+    try {
+      const suspicious = await this.detectSuspiciousSessions(userId, newSession);
+
+      if (suspicious.length > 0) {
+        console.log(`Found ${suspicious.length} suspicious sessions for user ${userId}`);
+        //websocket stuff here and also send alert to users current session
+
+        return suspicious;
+      }
+    } catch (error) {
+      console.error('Error checking suspicious activity:', error);
+      return [];
+    }
+  }
+
   async terminateSession(sessionId, userId)
   {
     try {

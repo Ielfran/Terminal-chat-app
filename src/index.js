@@ -57,7 +57,14 @@ const menu = () => {
     console.log('1. Login');
     console.log('2. Register');
     console.log('3. Exit');
-    rl.question('\nChoose an option: ', handleChoice);
+    rl.question('\nChoose an option: ', (input) => {
+        if (!input || input.trim() === '') {
+            console.log('❌ Please enter an option');
+            menu();
+            return;
+        }
+        handleChoice(input.trim());
+    });
 };
 
 // Helper to decode JWT token
@@ -128,7 +135,7 @@ const promptLogin = () => {
                 console.log('\n✅ Login successful!');
                 console.log(`Welcome, ${currentUser.username}!`);
                 console.log('Access Token:', accessToken.substring(0, 20) + '...');
-                
+                console.log('✅ Token stored in memory');
                 // Setup auto token refresh
                 setupTokenRefresh();
                 
@@ -175,6 +182,13 @@ const showAuthenticatedMenu = () => {
     console.log('\n💡 You can also type commands like /cleanup, /devices, /token here');
     
     rl.question('\nChoose an option: ', async (input) => {
+        
+        if (!input || input.trim() === '') {
+            console.log('❌ Please enter an option or command');
+            showAuthenticatedMenu();
+            return;
+        }
+        
          if (input.startsWith('/')) {
             await handleCommand(input);
             showAuthenticatedMenu(); // Return to menu after command
@@ -212,11 +226,18 @@ const showAuthenticatedMenu = () => {
 
 // List all active sessions
 const listSessions = async () => {
+    console.log('🔍 Debug - accessToken exists:', !!accessToken);
+    console.log('🔍 Debug - currentUser:', currentUser?.username);
+    
     if (!accessToken) {
         console.log('❌ You need to login first');
+        console.log('💡 Debug info:', { 
+            hasToken: !!accessToken, 
+            hasUser: !!currentUser,
+            tokenPreview: accessToken?.substring(0, 20) + '...'
+        });
         return;
     }
-    
     console.log('\n📊 Fetching your active sessions...');
     
     try {
@@ -598,6 +619,7 @@ const setupTokenRefresh = () => {
     refreshInterval = setInterval(async () => {
         if (refreshToken) {
             console.log('\n🔄 Checking token status...');
+            console.log('Current token valid:', !!accessToken);
             
             const tokenExpired = await isTokenExpired();
             
@@ -607,6 +629,8 @@ const setupTokenRefresh = () => {
             } else {
                 console.log('✅ Token still valid');
             }
+        } else {
+            console.log('⚠️ No refresh token available');
         }
     }, 5 * 60 * 1000);
 };
@@ -631,6 +655,71 @@ const isTokenExpired = () => {
         return true;
     }
 };
+
+
+const forceLogoutSession = async (sessionId) => {
+    if (!accessToken) {
+        console.log('❌ You need to login first');
+        return;
+    }
+    
+    console.log(`🔒 Force logging out session: ${sessionId}...`);
+    
+    try {
+        const response = await axios.post(`${BASE_URL}/sessions/${sessionId}/force-logout`, {}, {
+            headers: { Authorization: `Bearer ${accessToken}` }
+        });
+        
+        console.log(`✅ ${response.data.message}`);
+        await listSessions();
+    } catch (err) {
+        console.log('❌ Failed to force logout session:', err.response?.data?.error || err.message);
+    }
+};
+
+
+
+const checkSuspiciousSessions = async () => {
+    if (!accessToken) {
+        console.log('❌ You need to login first');
+        return;
+    }
+    
+    console.log('🔍 Checking for suspicious sessions...');
+    
+    try {
+        const response = await axios.get(`${BASE_URL}/sessions/suspicious`, {
+            headers: { Authorization: `Bearer ${accessToken}` }
+        });
+        
+        const sessions = response.data.data;
+        
+        if (sessions.length === 0) {
+            console.log('✅ No suspicious sessions found');
+        } else {
+            console.log('\n' + '━'.repeat(60));
+            console.log('⚠️ SUSPICIOUS SESSIONS FOUND');
+            console.log('━'.repeat(60));
+            
+            sessions.forEach(session => {
+                console.log(`\n🔴 Session ID: ${session.sessionId}`);
+                console.log(`   Device: ${session.deviceInfo?.type} · ${session.deviceInfo?.browser}`);
+                console.log(`   Location: ${session.location?.city}, ${session.location?.country}`);
+                console.log(`   Risk Score: ${session.riskScore}/100`);
+                console.log('   Reasons:');
+                session.reasons.forEach(reason => {
+                    console.log(`     • ${reason}`);
+                });
+            });
+            console.log('━'.repeat(60) + '\n');
+        }
+    } catch (err) {
+        console.log('❌ Failed to check suspicious sessions:', err.response?.data?.error || err.message);
+    }
+};
+
+
+
 
 // Connect to WebSocket
 const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) => {
@@ -734,6 +823,45 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
         if (inChat && data.from !== currentUser.id) {
             printMessage(`💬 [#${data.roomId}] ${data.fromUsername}: ${data.content}`);
         }
+    });
+
+
+    socket.on('security-alert', (data) => {
+        console.log('\n' + '🔐'.repeat(20));
+        
+        // Different icons for different alert types
+        let icon = '🔐';
+        if (data.type === 'NEW_DEVICE_LOGIN') icon = '🆕';
+        if (data.type === 'FORCE_LOGOUT') icon = '⚠️';
+        if (data.type === 'SESSION_TERMINATED') icon = '🔚';
+        
+        console.log(`${icon} SECURITY ALERT: ${data.type}`);
+        console.log('🔐'.repeat(20));
+        console.log(data.message);
+        
+        if (data.device) console.log(`Device: ${data.device}`);
+        if (data.location) console.log(`Location: ${data.location}`);
+        if (data.time) console.log(`Time: ${data.time}`);
+        
+        console.log('🔐'.repeat(20) + '\n');
+        
+        if (inChat) {
+            rl.prompt();
+        }
+    });
+
+    socket.on('force-disconnect', (data) => {
+        console.log('\n' + '⚠️'.repeat(20));
+        console.log('⚠️ FORCE DISCONNECT');
+        console.log('⚠️'.repeat(20));
+        console.log(data.message);
+        console.log(`Terminated by: ${data.terminatedBy}`);
+        console.log(`Time: ${data.time}`);
+        console.log('⚠️'.repeat(20) + '\n');
+
+        // Clean up and return to menu
+        cleanup();
+        menu();
     });
 
     socket.on('private-message', (data) => {
@@ -847,6 +975,19 @@ const logout = async () => {
     }
 };
 
+const getTokenTimeLeft = async () => {
+    if (!accessToken) return 'N/A';
+    try {
+        const base64Url = accessToken.split('.')[1];
+        const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+        const payload = JSON.parse(atob(base64));
+        const timeLeft = Math.round((payload.exp * 1000 - Date.now()) / 60000);
+        return timeLeft > 0 ? `${timeLeft} minutes` : 'Expired';
+    } catch {
+        return 'Unknown';
+    }
+};
+
 // Cleanup function
 const cleanup = () => {
     if (socket) {
@@ -894,8 +1035,11 @@ const handleCommand = async (command) => {
             console.log('  /devices           - List all active devices');
             console.log('  /devices details <id> - Show device details');
             console.log('  /devices trust <id>   - Mark device as trusted');
+            console.log('  /status            - shows the session detail');
             console.log('  /logout <id>       - Logout specific device');
             console.log('  /logout-other      - Logout all other devices');
+            console.log('  /force-logout <id> - Force logout a session');
+            console.log('  /suspicious        - Check for suspicious sessions');
             console.log('  /cleanup           - Clean up old sessions');
             console.log('  /cleanup-all       - Clean up ALL other sessions');
             console.log('  /limits            - Show rate limit status');
@@ -996,6 +1140,18 @@ const handleCommand = async (command) => {
             await logoutAllOtherDevices();
             break;
 
+        case '/force-logout':
+            if (parts.length > 1) {
+                await forceLogoutSession(parts[1]);
+            } else {
+                console.log('Please provide a session ID, Usage: /force-logout <sessionId>');
+            }
+            break;
+
+        case '/suspicious':
+            await checkSuspiciousSessions();
+            break;
+        
         case '/trust':
             if (parts.length > 1) {
                 await trustDevice(parts[1]);
@@ -1041,6 +1197,19 @@ const handleCommand = async (command) => {
             } catch (err) {
                 console.log('❌ Could not decode token');
             }
+            break;
+        
+        case '/status':
+            console.log('\n📊 SESSION STATUS');
+            console.log('━'.repeat(40));
+            console.log(`Logged in: ${!!currentUser ? '✅ Yes' : '❌ No'}`);
+            console.log(`Username: ${currentUser?.username || 'N/A'}`);
+            console.log(`Has accessToken: ${!!accessToken ? '✅' : '❌'}`);
+            console.log(`Has refreshToken: ${!!refreshToken ? '✅' : '❌'}`);
+            console.log(`Session ID: ${sessionId || 'N/A'}`);
+            console.log(`In chat: ${inChat ? '✅' : '❌'}`);
+            console.log(`Token expires in: ${await getTokenTimeLeft()}`);
+            console.log('━'.repeat(40) + '\n');
             break;
 
         case '/quit':

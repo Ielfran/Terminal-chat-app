@@ -1,5 +1,5 @@
-// src/modules/auth/auth.controller.js
 import authService from './auth.service.js';
+import socketServer from '../../config/socket.js';
 
 export const register = async (req, res) => {
   try {
@@ -222,14 +222,22 @@ export const terminateSession = async (req, res) => {
     const userId = req.user.id;
     const currentSessionId = req.session.sessionId;
 
-    // Prevent terminating current session
     if (sessionId === currentSessionId) {
       return res.status(400).json({ 
         error: 'Cannot terminate current session. Use logout instead.' 
       });
     }
 
-    await authService.terminateSession(sessionId, userId);
+    const session = await sessionService.getSessionById(sessionId, userId);
+    await sessionService.terminateSession(sessionId, userId);
+
+    if (session && session.sessionId !== currentSessionId) {
+      socketServer.io.to(`session:${sessionId}`).emit('force-disconnect', {
+        message: 'Your session was terminated from another device',
+        terminatedBy: req.user.username,
+        time: new Date().toLocaleString()
+      });
+    }
 
     res.json({
       success: true,

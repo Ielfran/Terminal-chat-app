@@ -1,4 +1,5 @@
-// src/modules/sessions/session.controller.js
+
+import socketServer from '../../config/socket.js';
 import sessionService from './session.service.js';
 import userRepository from '../user/user.repository.js'; // ADD THIS IMPORT
 import sessionRepository from './session.repository.js'; // ADD THIS IMPORT
@@ -256,7 +257,104 @@ export const cleanupOldSessions = async (req, res) => {
   }
 };
 
-// FIXED: Clean up ALL sessions except current
+
+
+export const forceLogoutSession = async (req, res) => {
+  try {
+    const { sessionId } = req.params;
+    const requestingUserId = req.user.id;
+    const isAdmin = req.user.isAdmin || false;
+
+    const session = await sessionRepository.findById(sessionId);
+
+    if (!session) {
+      return res.status(404).json({ error: 'Session not found' });
+    }
+
+    if (!isAdmin && session.userId.toString() !== requestingUserId.toString()) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+
+    await sessionRepository.deactivate(sessionId);
+
+    const user = await userRepository.findById(session.userId);
+
+    console.log(`Force logout: Session ${sessionId} for user ${user?.username || 'unknown'} terminated by ${req.user.username}`);
+
+    if (session.userId.toString() !== requestingUserId.toString()) {
+      socketServer.io.to(`user:${session.userId}`).emit('security-alert', {
+        type: 'FORCE_LOGOUT',
+        message: `Your session was force logged out by ${req.user.username}`,
+        device: session.deviceInfo ? 
+          `${session.deviceInfo.browser} on ${session.deviceInfo.os}` : 
+          'Unknown device',
+        location: session.location ? 
+          `${session.location.city}, ${session.location.country}` : 
+          'Unknown location',
+        time: new Date().toLocaleString(),
+        sessionId: session.sessionId
+      });
+    }
+
+    res.json({
+      success: true,
+      message: 'Session force logged out successfully',
+      data: {
+        sessionId,
+        userId: session.userId,
+        forcedBy: req.user.username,
+        timestamp: new Date()
+      }
+    });
+  } catch (error) {
+    console.error('Error force logging out session:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+export const forceLogoutAllUserSessions = async (req, res) => {
+  try {
+    const { userId } = req.params;
+    const requestingUserId = req.user.id;
+    const isAdmin = req.user.isAdmin || false;
+    
+    // Only admins can force logout all sessions of another user
+    if (!isAdmin && userId !== requestingUserId) {
+      return res.status(403).json({ error: 'Forbidden: Admin access required' });
+    }
+    
+    // Get all active sessions for the user
+    const sessions = await sessionRepository.findActiveByUser(userId);
+    
+    // Deactivate all sessions
+    let terminatedCount = 0;
+    for (const session of sessions) {
+      await sessionRepository.deactivate(session.sessionId);
+      terminatedCount++;
+    }
+    
+    // Get user info for logging
+    const user = await userRepository.findById(userId);
+    
+    console.log(`🔒 Force logout all: ${terminatedCount} sessions for user ${user?.username || 'unknown'} terminated by ${req.user.username}`);
+    
+    res.json({
+      success: true,
+      message: `Force logged out ${terminatedCount} sessions`,
+      data: {
+        userId,
+        terminatedCount,
+        forcedBy: req.user.username,
+        timestamp: new Date()
+      }
+    });
+  } catch (error) {
+    console.error('Error force logging out user sessions:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+
 export const cleanupAllSessions = async (req, res) => {
   try {
     const userId = req.user.id;

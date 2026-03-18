@@ -33,6 +33,13 @@ app.post('/sessions/:sessionId/trust', requireAuth, sessionController.trustDevic
 app.post('/sessions/cleanup', requireAuth, sessionController.cleanupOldSessions);
 app.post('/sessions/cleanup-all', requireAuth, sessionController.cleanupAllSessions);
 
+app.post('/sessions/:sessionId/force-logout', requireAuth, sessionController.forceLogoutSession);
+app.post('/admin/users/:userId/force-logout-all', requireAuth, sessionController.forceLogoutAllUserSessions);
+
+// Add this alongside your other routes
+app.post('/sessions/logout-all', requireAuth, authController.logoutAll);
+app.post('/logout-all', requireAuth, authController.logoutAll);
+
 app.get('/health', (req, res) => {
     res.json({ 
         status: 'ok', 
@@ -55,7 +62,7 @@ app.use((err, req, res, next) => {
 export default app;const WebSocket = require('ws');
 const readline = require('readline');
 
-const WS_URL = 'ws://localhost:8081/chat';
+const WS_URL = 'ws://localhost:3000';
 
 console.log(`Connecting to ${WS_URL}...`);
 
@@ -610,9 +617,16 @@ const showAuthenticatedMenu = () => {
     console.log('4. 🔑 Verify Token');
     console.log('5. 📱 View My Devices');
     console.log('6. 🚪 Logout');
+    console.log('\n💡 You can also type commands like /cleanup, /devices, /token here');
     
-    rl.question('\nChoose an option: ', async (choice) => {
-        switch (choice) {
+    rl.question('\nChoose an option: ', async (input) => {
+         if (input.startsWith('/')) {
+            await handleCommand(input);
+            showAuthenticatedMenu(); // Return to menu after command
+            return;
+        }
+        
+        switch (input) {
             case '1':
                 showPersonalChats();
                 break;
@@ -632,7 +646,7 @@ const showAuthenticatedMenu = () => {
                 showAuthenticatedMenu();
                 break;
             case '6':
-                logout();
+                await logout();
                 break;
             default:
                 console.log('Invalid option');
@@ -1063,6 +1077,71 @@ const isTokenExpired = () => {
     }
 };
 
+
+const forceLogoutSession = async (sessionId) => {
+    if (!accessToken) {
+        console.log('❌ You need to login first');
+        return;
+    }
+    
+    console.log(`🔒 Force logging out session: ${sessionId}...`);
+    
+    try {
+        const response = await axios.post(`${BASE_URL}/sessions/${sessionId}/force-logout`, {}, {
+            headers: { Authorization: `Bearer ${accessToken}` }
+        });
+        
+        console.log(`✅ ${response.data.message}`);
+        await listSessions();
+    } catch (err) {
+        console.log('❌ Failed to force logout session:', err.response?.data?.error || err.message);
+    }
+};
+
+
+
+const checkSuspiciousSessions = async () => {
+    if (!accessToken) {
+        console.log('❌ You need to login first');
+        return;
+    }
+    
+    console.log('🔍 Checking for suspicious sessions...');
+    
+    try {
+        const response = await axios.get(`${BASE_URL}/sessions/suspicious`, {
+            headers: { Authorization: `Bearer ${accessToken}` }
+        });
+        
+        const sessions = response.data.data;
+        
+        if (sessions.length === 0) {
+            console.log('✅ No suspicious sessions found');
+        } else {
+            console.log('\n' + '━'.repeat(60));
+            console.log('⚠️ SUSPICIOUS SESSIONS FOUND');
+            console.log('━'.repeat(60));
+            
+            sessions.forEach(session => {
+                console.log(`\n🔴 Session ID: ${session.sessionId}`);
+                console.log(`   Device: ${session.deviceInfo?.type} · ${session.deviceInfo?.browser}`);
+                console.log(`   Location: ${session.location?.city}, ${session.location?.country}`);
+                console.log(`   Risk Score: ${session.riskScore}/100`);
+                console.log('   Reasons:');
+                session.reasons.forEach(reason => {
+                    console.log(`     • ${reason}`);
+                });
+            });
+            console.log('━'.repeat(60) + '\n');
+        }
+    } catch (err) {
+        console.log('❌ Failed to check suspicious sessions:', err.response?.data?.error || err.message);
+    }
+};
+
+
+
+
 // Connect to WebSocket
 const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) => {
     console.log('Connecting to chat server...');
@@ -1122,8 +1201,11 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     });
 
     socket.on('new-message', (data) => {
+        /* console.log('📨 Received message data:', data);
+         */
         if (inChat && data.from !== currentUser.id) {
-            printMessage(`💬 [${data.chatType}] ${data.fromUsername}: ${data.content}`);
+            const username = data.fromUsername || data.username || data.senderName || 'Unknown';
+            printMessage(`💬 [${data.chatType}] ${username}: ${data.content}`);
         }
     });
 
@@ -1164,6 +1246,45 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
         }
     });
 
+
+    socket.on('security-alert', (data) => {
+        console.log('\n' + '🔐'.repeat(20));
+        
+        // Different icons for different alert types
+        let icon = '🔐';
+        if (data.type === 'NEW_DEVICE_LOGIN') icon = '🆕';
+        if (data.type === 'FORCE_LOGOUT') icon = '⚠️';
+        if (data.type === 'SESSION_TERMINATED') icon = '🔚';
+        
+        console.log(`${icon} SECURITY ALERT: ${data.type}`);
+        console.log('🔐'.repeat(20));
+        console.log(data.message);
+        
+        if (data.device) console.log(`Device: ${data.device}`);
+        if (data.location) console.log(`Location: ${data.location}`);
+        if (data.time) console.log(`Time: ${data.time}`);
+        
+        console.log('🔐'.repeat(20) + '\n');
+        
+        if (inChat) {
+            rl.prompt();
+        }
+    });
+    
+    socket.on('force-disconnect', (data) => {
+        console.log('\n' + '⚠️'.repeat(20));
+        console.log('⚠️ FORCE DISCONNECT');
+        console.log('⚠️'.repeat(20));
+        console.log(data.message);
+        console.log(`Terminated by: ${data.terminatedBy}`);
+        console.log(`Time: ${data.time}`);
+        console.log('⚠️'.repeat(20) + '\n');
+
+        // Clean up and return to menu
+        cleanup();
+        menu();
+    });
+
     socket.on('private-message', (data) => {
         if (inChat && data.from !== currentUser.id) {
             printMessage(`📨 [Private from ${data.fromUsername}]: ${data.content}`);
@@ -1171,8 +1292,11 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     });
 
     socket.on('user-joined', (data) => {
+        console.log('👤 User joined data:', data); // ADD DEBUG
+        
         if (inChat && data.userId !== currentUser.id) {
-            printMessage(`🟢 ${data.username} joined the chat`);
+            const username = data.username || data.fromUsername || 'Unknown';
+            printMessage(`🟢 ${username} joined the chat`);
         }
     });
 
@@ -1309,25 +1433,26 @@ const handleCommand = async (command) => {
             console.log('\n' + '━'.repeat(60));
             console.log('📋 AVAILABLE COMMANDS');
             console.log('━'.repeat(60));
-            console.log('  /help              - Show this help');
-            console.log('  /exit              - Exit to main menu');
-            console.log('  /quit              - Exit application');
-            console.log('\n📱 CHAT COMMANDS:');
+            console.log('📱 CHAT COMMANDS (type these while in a chat):');
             console.log('  /join [room]       - Join a room');
             console.log('  /personal          - List personal chats');
             console.log('  /groups            - List group chats');
             console.log('  /users             - Show users in current chat');
             console.log('  /clear             - Clear screen');
-            console.log('\n🔐 SESSION COMMANDS:');
+            console.log('\n🔐 SESSION COMMANDS (available anywhere with /):');
             console.log('  /devices           - List all active devices');
             console.log('  /devices details <id> - Show device details');
             console.log('  /devices trust <id>   - Mark device as trusted');
             console.log('  /logout <id>       - Logout specific device');
             console.log('  /logout-other      - Logout all other devices');
+            console.log('  /force-logout <id> - Force logout a session');
+            console.log('  /suspicious        - Check for suspicious sessions');
             console.log('  /cleanup           - Clean up old sessions');
             console.log('  /cleanup-all       - Clean up ALL other sessions');
             console.log('  /limits            - Show rate limit status');
             console.log('  /token             - Show token information');
+            console.log('  /help              - Show this help');
+            console.log('  /quit              - Exit application');
             console.log('━'.repeat(60) + '\n');
             break;
 
@@ -1422,6 +1547,18 @@ const handleCommand = async (command) => {
             await logoutAllOtherDevices();
             break;
 
+        case '/force-logout':
+            if (parts.length > 1) {
+                await forceLogoutSession(parts[1]);
+            } else {
+                console.log('Please provide a session ID, Usage: /force-logout <sessionId>');
+            }
+            break;
+
+        case '/suspicious':
+            await checkSuspiciousSessions();
+            break;
+        
         case '/trust':
             if (parts.length > 1) {
                 await trustDevice(parts[1]);
@@ -2062,18 +2199,37 @@ class SocketServer
         methods: ['GET', 'POST']
       }
     });
-
+    
     this.io.use(async (socket, next) => {
       try {
         const token = socket.handshake.auth.token;
         if (!token) {
-            return next(new Error('Authentication required'));
+          console.log('❌ WebSocket: No token provided');
+          return next(new Error('Authentication required'));
         }
+
+        console.log('🔑 WebSocket: Verifying token...');
+        console.log('Token prefix:', token.substring(0, 20) + '...');
+
+        // Try to decode without verification to see what's in it
+        try {
+          const base64Url = token.split('.')[1];
+          const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+          const payload = JSON.parse(atob(base64));
+          console.log('Token payload:', payload);
+        } catch (e) {
+          console.log('Could not decode token payload');
+        }
+
         const user = await authService.verifyToken(token);
-        socket.userId = user.id;
+
+        socket.userId = user.id || user.userId;
         socket.username = user.username;
+
+        console.log(`✅ WebSocket authenticated for user: ${socket.username}`);
         next();
       } catch (err) {
+        console.error('❌ WebSocket auth error:', err.message);
         next(new Error('Invalid token'));
       }
     });
@@ -2097,14 +2253,17 @@ class SocketServer
   handleConnection(socket)
   {
     console.log(`User connected: ${socket.username} (${socket.userId})`);
-
+    socket.join(`user:${socket.userId}`);
+  
+    socket.join(`session:${socket.sessionId}`);
+    
     this.connectedUsers.set(socket.userId, {
       socketId: socket.id,
       username: socket.username,
       joinedAt: new Date(),
       ip: socket.handshake.address
     });
-
+    
     socket.emit('online-users', this.getOnlineUsers());
 
     this.sendRateLimitStatus(socket);
@@ -3478,7 +3637,7 @@ class TokenUtils
         sessionId,
         type: 'access'
       },
-      authConfig.accessToken.secret,
+      authConfig.accessToken.secret,  // Use config
       {
         expiresIn: authConfig.accessToken.expiresIn,
         algorithm: authConfig.accessToken.algorithm
@@ -3491,7 +3650,7 @@ class TokenUtils
         sessionId,
         type: 'refresh'
       },
-      authConfig.refreshToken.secret,
+      authConfig.refreshToken.secret,  // Use config
       {
         expiresIn: authConfig.refreshToken.expiresIn,
         algorithm: authConfig.refreshToken.algorithm,
@@ -3519,6 +3678,17 @@ class TokenUtils
       return decoded;
     } catch (error) {
       throw new Error('Invalid or expired refresh token');
+    }
+  }
+
+  // Add this method for legacy token verification
+  verifyLegacyToken(token)
+  {
+    try {
+      const decoded = jwt.verify(token, authConfig.accessToken.secret);
+      return decoded;
+    } catch (error) {
+      throw new Error('Invalid or expired token');
     }
   }
 
@@ -3784,6 +3954,14 @@ export const terminateSession = async (req, res) => {
 
     await authService.terminateSession(sessionId, userId);
 
+     if (session && session.sessionId !== currentSessionId) {
+      socketServer.io.to(`session:${sessionId}`).emit('force-disconnect', {
+        message: 'Your session was terminated from another device',
+        terminatedBy: req.user.username,
+        time: new Date().toLocaleString()
+      });
+    }
+
     res.json({
       success: true,
       message: 'Session terminated successfully'
@@ -3794,11 +3972,13 @@ export const terminateSession = async (req, res) => {
 };// src/modules/auth/auth.service.js
 import userRepository from '../user/user.repository.js';
 import sessionService from '../sessions/session.service.js';
+import authConfig from '../../config/auth.config.js'; // ADD THIS IMPORT
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'secret-key';
-const JWT_EXPIRES = '24h';
+// Remove these hardcoded values
+// const JWT_SECRET = process.env.JWT_SECRET || 'secret-key';
+// const JWT_EXPIRES = '24h';
 
 class AuthService
 {
@@ -3811,7 +3991,6 @@ class AuthService
         throw new Error('Username and password are required');
       }
 
-      // Check if user exists
       const existing = await userRepository.findByUsername(username);
       console.log('Existing user check result:', existing ? 'Found' : 'Not found');
 
@@ -3820,7 +3999,6 @@ class AuthService
         throw new Error('Username already exists');
       }
 
-      // Create user
       console.log('Creating user in repository...');
       const user = await userRepository.createUser({ username, password });
       console.log('✅ User created in repository:', user);
@@ -3858,18 +4036,17 @@ class AuthService
       console.log('✅ Password verified for user:', username);
       console.log('🔄 Creating session for user:', user._id);
       
-      // Create session for this login
       const session = await sessionService.createSession(user._id, req);
       console.log('✅ Session created successfully');
 
-      // Generate legacy token for backward compatibility
+      // Generate legacy token using the SAME secret as access tokens
       const legacyToken = jwt.sign(
         {
           id: user._id,
           username: user.username
         },
-        JWT_SECRET,
-        { expiresIn: JWT_EXPIRES }
+        authConfig.accessToken.secret,  // USE THE SAME SECRET
+        { expiresIn: '24h' }  // Keep longer expiry for legacy
       );
 
       console.log('✅ Login successful for user:', username);
@@ -3896,8 +4073,28 @@ class AuthService
     try {
       console.log('🔍 Verifying token...');
       
-      const decoded = jwt.verify(token, JWT_SECRET);
-
+      // First try to verify as access token
+      try {
+        const decoded = jwt.verify(token, authConfig.accessToken.secret);
+        console.log('✅ Token verified as access token');
+        
+        const user = await userRepository.findById(decoded.userId || decoded.id);
+        if (!user) {
+          throw new Error('User no longer exists');
+        }
+        return {
+          id: user._id,
+          userId: user._id,
+          username: user.username,
+          ...decoded
+        };
+      } catch (accessErr) {
+        console.log('Not an access token, trying as legacy...');
+      }
+      
+      // Then try as legacy token (using the same secret)
+      const decoded = jwt.verify(token, authConfig.accessToken.secret);
+      
       const user = await userRepository.findById(decoded.id);
       if (!user) {
         console.log('❌ User no longer exists:', decoded.id);
@@ -3905,7 +4102,11 @@ class AuthService
       }
 
       console.log('✅ Token verified for user:', decoded.username);
-      return decoded;
+      return {
+        id: user._id,
+        username: user.username,
+        ...decoded
+      };
     } catch (err) {
       console.error('❌ Token verification failed:', err.message);
       throw new Error('Invalid or expired token');
@@ -3957,7 +4158,6 @@ class AuthService
       console.log('📋 Getting sessions for user:', userId);
       const sessions = await sessionService.getUserSessions(userId);
       
-      // Mark current session
       const sessionsWithCurrent = sessions.map(s => ({
         ...s,
         isCurrent: s.sessionId === currentSessionId
@@ -3971,7 +4171,6 @@ class AuthService
     }
   }
 
-  // NEW: Get sessions with detailed formatting
   async getUserSessionsWithDetails(userId, currentSessionId)
   {
     try {
@@ -3982,6 +4181,113 @@ class AuthService
     } catch (error) {
       console.error('❌ Failed to get detailed user sessions:', error);
       throw error;
+    }
+  }
+
+  async detectSuspiciousSessions(userId, currentSession) {
+    try {
+      console.log(`🔍 Checking for suspicious sessions for user: ${userId}`);
+      
+      const user = await userRepository.findById(userId);
+      const activeSessions = await sessionRepository.findActiveByUser(userId);
+      
+      const suspiciousSessions = [];
+      
+      for (const session of activeSessions) {
+        // Skip current session
+        if (session.sessionId === currentSession?.sessionId) continue;
+        
+        const reasons = [];
+        
+        // Check 1: Impossible travel (same user, different locations in short time)
+        if (currentSession && session.location?.country !== currentSession.location?.country) {
+          const timeDiff = Math.abs(new Date(session.lastActive) - new Date(currentSession.lastActive)) / (1000 * 60); // minutes
+          
+          if (timeDiff < 60) { // Less than 1 hour between logins from different countries
+            reasons.push(`Impossible travel: ${session.location?.country} and ${currentSession.location?.country} within ${Math.round(timeDiff)} minutes`);
+          }
+        }
+        
+        // Check 2: Old device, new location
+        if (session.visitCount > 5 && session.location?.country !== user.lastKnownLocation?.country) {
+          reasons.push('Known device from new location');
+        }
+        
+        // Check 3: Multiple failed attempts before this session
+        if (session.failedAttempts > 3) {
+          reasons.push(`Multiple failed attempts: ${session.failedAttempts}`);
+        }
+        
+        // Check 4: Unusual user agent
+        const botDetected = deviceUtils.isBot(session.userAgent);
+        if (botDetected) {
+          reasons.push('Bot/crawler detected');
+        }
+        
+        // Check 5: VPN/Proxy detected (if you have that service)
+        if (session.ipType === 'vpn' || session.ipType === 'proxy') {
+          reasons.push('VPN/Proxy detected');
+        }
+        
+        if (reasons.length > 0) {
+          suspiciousSessions.push({
+            sessionId: session.sessionId,
+            deviceInfo: session.deviceInfo,
+            location: session.location,
+            reasons,
+            riskScore: reasons.length * 20 // 20 points per reason
+          });
+          
+          // Auto-force logout high-risk sessions
+          if (reasons.length >= 2) {
+            console.log(`⚠️ Auto-force logging out suspicious session: ${session.sessionId}`);
+            await this.forceLogoutSession(session.sessionId, userId, 'Suspicious activity detected');
+          }
+        }
+      }
+      
+      return suspiciousSessions;
+    } catch (error) {
+      console.error('Error detecting suspicious sessions:', error);
+      return [];
+    }
+  }
+
+
+  async forceLogoutSession(sessionId, userId, reason = 'No reason provided')
+  {
+    try {
+      const session = await sessionRepository.findById(sessionId);
+
+      if (!session) {
+        throw new Error('Session not found');
+      }
+
+      await sessionRepository.deactivate(sessionId);
+
+      console.log(`🔒 Auto force logout: Session ${sessionId} for user ${userId} - Reason: ${reason}`);
+      //notification and all
+      return true;
+    } catch (error) {
+      console.error('Error force logging out session:', error);
+      return false;
+    }
+  }
+
+  async checkForSuspiciousActivity(userId, newSession)
+  {
+    try {
+      const suspicious = await this.detectSuspiciousSessions(userId, newSession);
+
+      if (suspicious.length > 0) {
+        console.log(`Found ${suspicious.length} suspicious sessions for user ${userId}`);
+        //websocket stuff here and also send alert to users current session
+
+        return suspicious;
+      }
+    } catch (error) {
+      console.error('Error checking suspicious activity:', error);
+      return [];
     }
   }
 
@@ -4276,7 +4582,8 @@ class RoomRepository {
     }
 }
 
-export default new RoomRepository();// src/modules/sessions/session.controller.js
+export default new RoomRepository();
+import socketServer from '../../config/socket.js';
 import sessionService from './session.service.js';
 import userRepository from '../user/user.repository.js'; // ADD THIS IMPORT
 import sessionRepository from './session.repository.js'; // ADD THIS IMPORT
@@ -4534,7 +4841,106 @@ export const cleanupOldSessions = async (req, res) => {
   }
 };
 
-// FIXED: Clean up ALL sessions except current
+
+
+export const forceLogoutSession = async (req, res) => {
+  try {
+    const { sessionId } = req.params;
+    const requestingUserId = req.user.id;
+    const isAdmin = req.user.isAdmin || false;
+
+    const session = await sessionRepository.findById(sessionId);
+
+    if (!session) {
+      return res.status(404).json({ error: 'Session not found' });
+    }
+
+    if (!isAdmin && session.userId.toString() !== requestingUserId.toString()) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+
+    await sessionRepository.deactivate(sessionId);
+
+    const user = await userRepository.findById(session.userId);
+
+    console.log(`Force logout: Session ${sessionId} for user ${user?.username || 'unknown'} terminated by ${req.user.username}`);
+
+    // 🔔 NOTIFICATION: Alert the affected user if it's not their current session
+    if (session.userId.toString() !== requestingUserId.toString()) {
+      // Get all sockets for this user and notify them
+      socketServer.io.to(`user:${session.userId}`).emit('security-alert', {
+        type: 'FORCE_LOGOUT',
+        message: `Your session was force logged out by ${req.user.username}`,
+        device: session.deviceInfo ? 
+          `${session.deviceInfo.browser} on ${session.deviceInfo.os}` : 
+          'Unknown device',
+        location: session.location ? 
+          `${session.location.city}, ${session.location.country}` : 
+          'Unknown location',
+        time: new Date().toLocaleString(),
+        sessionId: session.sessionId
+      });
+    }
+
+    res.json({
+      success: true,
+      message: 'Session force logged out successfully',
+      data: {
+        sessionId,
+        userId: session.userId,
+        forcedBy: req.user.username,
+        timestamp: new Date()
+      }
+    });
+  } catch (error) {
+    console.error('Error force logging out session:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+export const forceLogoutAllUserSessions = async (req, res) => {
+  try {
+    const { userId } = req.params;
+    const requestingUserId = req.user.id;
+    const isAdmin = req.user.isAdmin || false;
+    
+    // Only admins can force logout all sessions of another user
+    if (!isAdmin && userId !== requestingUserId) {
+      return res.status(403).json({ error: 'Forbidden: Admin access required' });
+    }
+    
+    // Get all active sessions for the user
+    const sessions = await sessionRepository.findActiveByUser(userId);
+    
+    // Deactivate all sessions
+    let terminatedCount = 0;
+    for (const session of sessions) {
+      await sessionRepository.deactivate(session.sessionId);
+      terminatedCount++;
+    }
+    
+    // Get user info for logging
+    const user = await userRepository.findById(userId);
+    
+    console.log(`🔒 Force logout all: ${terminatedCount} sessions for user ${user?.username || 'unknown'} terminated by ${req.user.username}`);
+    
+    res.json({
+      success: true,
+      message: `Force logged out ${terminatedCount} sessions`,
+      data: {
+        userId,
+        terminatedCount,
+        forcedBy: req.user.username,
+        timestamp: new Date()
+      }
+    });
+  } catch (error) {
+    console.error('Error force logging out user sessions:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+
 export const cleanupAllSessions = async (req, res) => {
   try {
     const userId = req.user.id;
@@ -4979,6 +5385,16 @@ class SessionService {
 
       // If new device, update user's known devices
       if (isNewDevice) {
+          if (socketServer && socketServer.io) {
+            socketServer.io.to(`user:${userId}`).emit('security-alert', {
+              type: 'NEW_DEVICE_LOGIN',
+              message: `New device logged into your account`,
+              device: deviceUtils.getDeviceSummary(deviceInfo),
+              location: `${location.city}, ${location.country}`,
+              time: new Date().toLocaleString(),
+              trustScore: trustScore
+            });
+          }
         await userRepository.addKnownDevice(userId, {
           fingerprint: fingerprint.fingerprint,
           deviceInfo: deviceInfo,

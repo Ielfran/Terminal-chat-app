@@ -6,6 +6,7 @@ import geoUtils from '../../utils/geo.utils.js';
 import fingerprintUtils from '../../utils/fingerprint.utils.js';
 import deviceUtils from '../../utils/device.utils.js';
 import authConfig from '../../config/auth.config.js';
+import socketServer from '../../config/socket.js';
 import { ObjectId } from 'mongodb';
 
 class SessionService {
@@ -49,6 +50,16 @@ class SessionService {
 
       // If new device, update user's known devices
       if (isNewDevice) {
+          if (socketServer && socketServer.io) {
+            socketServer.io.to(`user:${userId}`).emit('security-alert', {
+              type: 'NEW_DEVICE_LOGIN',
+              message: `New device logged into your account`,
+              device: deviceUtils.getDeviceSummary(deviceInfo),
+              location: `${location.city}, ${location.country}`,
+              time: new Date().toLocaleString(),
+              trustScore: trustScore
+            });
+          }
         await userRepository.addKnownDevice(userId, {
           fingerprint: fingerprint.fingerprint,
           deviceInfo: deviceInfo,
