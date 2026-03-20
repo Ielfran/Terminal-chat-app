@@ -128,14 +128,21 @@ const promptLogin = () => {
                 // Store all tokens
                 token = response.data.token;
                 accessToken = response.data.accessToken;
-                refreshToken = response.data.refreshToken;
+                refreshToken = response.data.refreshToken;   // FIX: server now sends this
                 sessionId = response.data.sessionId;
                 currentUser = response.data.user;
                 
                 console.log('\n✅ Login successful!');
                 console.log(`Welcome, ${currentUser.username}!`);
                 console.log('Access Token:', accessToken.substring(0, 20) + '...');
-                console.log('✅ Token stored in memory');
+
+                // Confirm refresh token was received
+                if (refreshToken) {
+                    console.log('✅ Refresh token stored in memory');
+                } else {
+                    console.log('⚠️ Warning: No refresh token received. Auto-refresh will not work.');
+                }
+                
                 // Setup auto token refresh
                 setupTokenRefresh();
                 
@@ -541,7 +548,7 @@ const verifyToken = async () => {
     }
 };
 
-// FIXED: Cleanup old sessions
+// Cleanup old sessions
 const cleanupOldSessions = async () => {
     if (!accessToken) {
         console.log('❌ You need to login first');
@@ -562,7 +569,7 @@ const cleanupOldSessions = async () => {
     }
 };
 
-// FIXED: Cleanup all sessions
+// Cleanup all sessions
 const cleanupAllSessions = async () => {
     if (!accessToken) {
         console.log('❌ You need to login first');
@@ -583,7 +590,15 @@ const cleanupAllSessions = async () => {
     }
 };
 
+// FIX: Properly stores the rotated refresh token, and forces re-login if the
+// server doesn't return a new one (which would mean the old token is now invalid
+// server-side and the next call would trigger a false "token reuse" security alert).
 const refreshAccessToken = async () => {
+    if (!refreshToken) {
+        console.log('❌ No refresh token available');
+        return false;
+    }
+
     try {
         console.log('🔄 Attempting to refresh token...');
         
@@ -591,18 +606,41 @@ const refreshAccessToken = async () => {
             refreshToken: refreshToken
         });
         
+        // Update access token
         accessToken = response.data.accessToken;
+        
+        // FIX: Always update stored refreshToken with the newly rotated one.
+        // If the server doesn't return one, the old token is already invalidated
+        // server-side — continuing to use it would trigger a token-reuse security
+        // alert and revoke all sessions. Force re-login instead.
         if (response.data.refreshToken) {
             refreshToken = response.data.refreshToken;
+            console.log('✅ Refresh token rotated and stored successfully');
+        } else {
+            console.log('⚠️ Server did not return a new refresh token.');
+            console.log('The old token is now invalid. Please login again.');
+            cleanup();
+            menu();
+            return false;
         }
         
         console.log('✅ Token refreshed successfully!');
         console.log('New access token:', accessToken.substring(0, 20) + '...');
+
+        if (response.data.expiresAt) {
+            console.log(`New token expires at: ${new Date(response.data.expiresAt).toLocaleString()}`);
+        }
         return true;
     } catch (err) {
         console.log('❌ Failed to refresh token:', err.response?.data?.error || err.message);
-        
-        if (err.response?.status === 401) {
+        if (err.response?.data?.error?.includes('Security alert') || 
+            err.response?.data?.error?.includes('token reuse')) {
+            console.log('\n🔐 SECURITY ALERT: Possible token theft detected!');
+            console.log('All sessions have been terminated for security.');
+            console.log('Please login again.\n');
+            cleanup();
+            menu();
+        } else if (err.response?.status === 401) {
             console.log('⚠️ Session expired. Please login again.');
             cleanup();
             menu();
@@ -656,7 +694,6 @@ const isTokenExpired = () => {
     }
 };
 
-
 const forceLogoutSession = async (sessionId) => {
     if (!accessToken) {
         console.log('❌ You need to login first');
@@ -676,8 +713,6 @@ const forceLogoutSession = async (sessionId) => {
         console.log('❌ Failed to force logout session:', err.response?.data?.error || err.message);
     }
 };
-
-
 
 const checkSuspiciousSessions = async () => {
     if (!accessToken) {
@@ -718,9 +753,6 @@ const checkSuspiciousSessions = async () => {
     }
 };
 
-
-
-
 // Connect to WebSocket
 const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) => {
     console.log('Connecting to chat server...');
@@ -731,7 +763,8 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     }
 
     socket = io('http://localhost:3000', {
-        auth: { token: accessToken }
+        auth: { token: accessToken },
+        transports: ['websocket', 'polling'] // Better fallback
     });
     
     socket.on('connect', () => {
@@ -746,6 +779,20 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
             currentRoom = `${chatType}:${chatId}`;
         } else {
             socket.emit('join-room', currentRoom);
+        }
+    });
+
+    socket.on('connect_error', (err) => {
+        console.log('❌ Connection error:', err.message);
+        if (err.message.includes('auth') || err.message.includes('token')) {
+            console.log('🔄 Token may be invalid, attempting refresh...');
+            refreshAccessToken().then(refreshed => {
+                if (refreshed) {
+                    console.log('✅ Token refreshed, reconnecting...');
+                    socket.auth = { token: accessToken };
+                    socket.connect();
+                }
+            });
         }
     });
 
@@ -780,21 +827,41 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     });
 
     socket.on('new-message', (data) => {
-        /* console.log('📨 Received message data:', data);
-         */
         if (inChat && data.from !== currentUser.id) {
             const username = data.fromUsername || data.username || data.senderName || 'Unknown';
             printMessage(`💬 [${data.chatType}] ${username}: ${data.content}`);
         }
     });
 
+    // SINGLE security-alert handler (consolidated)
     socket.on('security-alert', (data) => {
         console.log('\n' + '🔐'.repeat(20));
-        console.log('🔐 SECURITY ALERT');
+        
+        let icon = '🔐';
+        if (data.type === 'NEW_DEVICE_LOGIN') icon = '🆕';
+        if (data.type === 'FORCE_LOGOUT') icon = '⚠️';
+        if (data.type === 'SESSION_TERMINATED') icon = '🔚';
+        if (data.type === 'TOKEN_THEFT_DETECTED') {
+            icon = '🚨';
+            console.log('🚨 CRITICAL SECURITY ALERT!');
+        }
+
+        console.log(`${icon} SECURITY ALERT: ${data.type || 'General Alert'}`);
         console.log('🔐'.repeat(20));
         console.log(data.message);
+        
         if (data.device) console.log(`Device: ${data.device}`);
         if (data.location) console.log(`Location: ${data.location}`);
+        if (data.time) console.log(`Time: ${data.time}`);
+        if (data.severity === 'HIGH') {
+            console.log('\n⚠️ Action required: Please login again immediately!');
+            setTimeout(() => {
+                console.log('Force logging out for security...');
+                cleanup();
+                menu();
+            }, 3000);
+        }
+        
         console.log('🔐'.repeat(20) + '\n');
         
         if (inChat) {
@@ -825,31 +892,6 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
         }
     });
 
-
-    socket.on('security-alert', (data) => {
-        console.log('\n' + '🔐'.repeat(20));
-        
-        // Different icons for different alert types
-        let icon = '🔐';
-        if (data.type === 'NEW_DEVICE_LOGIN') icon = '🆕';
-        if (data.type === 'FORCE_LOGOUT') icon = '⚠️';
-        if (data.type === 'SESSION_TERMINATED') icon = '🔚';
-        
-        console.log(`${icon} SECURITY ALERT: ${data.type}`);
-        console.log('🔐'.repeat(20));
-        console.log(data.message);
-        
-        if (data.device) console.log(`Device: ${data.device}`);
-        if (data.location) console.log(`Location: ${data.location}`);
-        if (data.time) console.log(`Time: ${data.time}`);
-        
-        console.log('🔐'.repeat(20) + '\n');
-        
-        if (inChat) {
-            rl.prompt();
-        }
-    });
-
     socket.on('force-disconnect', (data) => {
         console.log('\n' + '⚠️'.repeat(20));
         console.log('⚠️ FORCE DISCONNECT');
@@ -871,8 +913,6 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     });
 
     socket.on('user-joined', (data) => {
-        console.log('👤 User joined data:', data); // ADD DEBUG
-        
         if (inChat && data.userId !== currentUser.id) {
             const username = data.username || data.fromUsername || 'Unknown';
             printMessage(`🟢 ${username} joined the chat`);
@@ -1035,9 +1075,12 @@ const handleCommand = async (command) => {
             console.log('  /devices           - List all active devices');
             console.log('  /devices details <id> - Show device details');
             console.log('  /devices trust <id>   - Mark device as trusted');
-            console.log('  /status            - shows the session detail');
+            console.log('  /status            - Shows the session detail');
             console.log('  /logout <id>       - Logout specific device');
             console.log('  /logout-other      - Logout all other devices');
+            console.log('  /refresh-token     - Refresh token and show it');
+            console.log('  /show-refresh      - Show current refresh token info');
+            console.log('  /save-token        - Save token');
             console.log('  /force-logout <id> - Force logout a session');
             console.log('  /suspicious        - Check for suspicious sessions');
             console.log('  /cleanup           - Clean up old sessions');
@@ -1168,6 +1211,40 @@ const handleCommand = async (command) => {
             await cleanupAllSessions();
             break;
         
+        case '/refresh-token':
+            console.log('🔄 Manually refreshing token...');
+            await refreshAccessToken();
+            break;    
+        
+        case '/show-refresh':
+            console.log('\n🔐 REFRESH TOKEN INFO');
+            console.log('━'.repeat(40));
+            console.log(`Has refresh token: ${!!refreshToken ? '✅ Yes' : '❌ No'}`);
+            if (refreshToken) {
+                console.log(`Token: ${refreshToken.substring(0, 40)}...`);
+                console.log(`Length: ${refreshToken.length} characters`);
+                // Try to decode it
+                try {
+                    const base64Url = refreshToken.split('.')[1];
+                    const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+                    const payload = JSON.parse(atob(base64));
+                    console.log(`Token type: ${payload.type}`);
+                    console.log(`User ID: ${payload.userId}`);
+                    console.log(`Session ID: ${payload.sessionId}`);
+                    const expiryTime = new Date(payload.exp * 1000);
+                    console.log(`Expires at: ${expiryTime.toLocaleString()}`);
+                } catch (e) {
+                    console.log('Could not decode token');
+                }
+            }
+            console.log('━'.repeat(40) + '\n');
+            break;
+        
+        case '/save-token':
+            console.log('💾 Saving old refresh token for testing...');
+            console.log('Old refresh token:', refreshToken);
+            break;
+
         case '/token':
             if (!accessToken) {
                 console.log('❌ No token available');
@@ -1188,6 +1265,7 @@ const handleCommand = async (command) => {
                 console.log(`User ID: ${payload.userId}`);
                 console.log(`Session ID: ${payload.sessionId}`);
                 console.log(`Token type: ${payload.type}`);
+                console.log(`Version: ${payload.version || 1}`);
                 console.log(`Issued at: ${new Date(payload.iat * 1000).toLocaleString()}`);
                 console.log(`Expires at: ${expiryTime.toLocaleString()}`);
                 console.log(`Time left: ${timeLeft} minutes`);

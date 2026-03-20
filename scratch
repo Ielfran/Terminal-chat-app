@@ -1,356 +1,479 @@
-// Force logout a session (can be called by system or admin)
-export const forceLogoutSession = async (req, res) => {
-  try {
-    const { sessionId } = req.params;
-    const requestingUserId = req.user.id;
-    const isAdmin = req.user.isAdmin || false; // You'd need to add admin field
-    
-    // Get the session
-    const session = await sessionRepository.findById(sessionId);
-    
-    if (!session) {
-      return res.status(404).json({ error: 'Session not found' });
-    }
-    
-    // Check permissions: either admin OR the session belongs to the user
-    if (!isAdmin && session.userId.toString() !== requestingUserId.toString()) {
-      return res.status(403).json({ error: 'Forbidden: Cannot force logout other users\' sessions' });
-    }
-    
-    // Deactivate the session
-    await sessionRepository.deactivate(sessionId);
-    
-    // Get user info for notification
-    const user = await userRepository.findById(session.userId);
-    
-    // Log the force logout
-    console.log(`🔒 Force logout: Session ${sessionId} for user ${user?.username || 'unknown'} terminated by ${req.user.username} (Admin: ${isAdmin})`);
-    
-    // If this was a force logout by admin, notify the user via WebSocket
-    if (isAdmin && session.userId.toString() !== requestingUserId.toString()) {
-      // You would need WebSocket server reference here
-      // This would notify the user that their session was terminated by admin
-    }
-    
-    res.json({
-      success: true,
-      message: 'Session force logged out successfully',
-      data: {
-        sessionId,
-        userId: session.userId,
-        forcedBy: req.user.username,
-        timestamp: new Date()
-      }
-    });
-  } catch (error) {
-    console.error('Error force logging out session:', error);
-    res.status(500).json({ error: error.message });
-  }
-};
+# 🔄 **Refresh Token Rotation - Complete Implementation**
 
-// Force logout all sessions for a user (admin only)
-export const forceLogoutAllUserSessions = async (req, res) => {
-  try {
-    const { userId } = req.params;
-    const requestingUserId = req.user.id;
-    const isAdmin = req.user.isAdmin || false;
-    
-    // Only admins can force logout all sessions of another user
-    if (!isAdmin && userId !== requestingUserId) {
-      return res.status(403).json({ error: 'Forbidden: Admin access required' });
-    }
-    
-    // Get all active sessions for the user
-    const sessions = await sessionRepository.findActiveByUser(userId);
-    
-    // Deactivate all sessions
-    let terminatedCount = 0;
-    for (const session of sessions) {
-      await sessionRepository.deactivate(session.sessionId);
-      terminatedCount++;
-    }
-    
-    // Get user info for logging
-    const user = await userRepository.findById(userId);
-    
-    console.log(`🔒 Force logout all: ${terminatedCount} sessions for user ${user?.username || 'unknown'} terminated by ${req.user.username}`);
-    
-    res.json({
-      success: true,
-      message: `Force logged out ${terminatedCount} sessions`,
-      data: {
-        userId,
-        terminatedCount,
-        forcedBy: req.user.username,
-        timestamp: new Date()
-      }
-    });
-  } catch (error) {
-    console.error('Error force logging out user sessions:', error);
-    res.status(500).json({ error: error.message });
-  }
-};
+Refresh token rotation is a **critical security feature** that issues a new refresh token every time one is used, making stolen tokens useless after first use.
+
+## 📚 **What is Refresh Token Rotation?**
+
+### **Without Rotation (Less Secure)**
+```
+Login 1: refreshToken = "abc123"
+Refresh 1: uses "abc123" → gets new accessToken, but refreshToken stays "abc123"
+Refresh 2: still uses "abc123"
+Refresh 3: still uses "abc123"
+
+❌ If stolen, token works forever!
 ```
 
-### **2. Add Routes to `app.js`**
+### **With Rotation (More Secure)**
+```
+Login 1: refreshToken = "abc123"
+Refresh 1: uses "abc123" → gets new accessToken + NEW refreshToken = "xyz789"
+Refresh 2: uses "xyz789" → gets new accessToken + NEW refreshToken = "def456"
+Refresh 3: uses "def456" → gets new accessToken + NEW refreshToken = "ghi012"
 
-```javascript
-// Add these to your app.js
-
-// Force logout a specific session (admin or self)
-app.post('/sessions/:sessionId/force-logout', requireAuth, sessionController.forceLogoutSession);
-
-// Force logout all sessions for a user (admin only)
-app.post('/admin/users/:userId/force-logout-all', requireAuth, sessionController.forceLogoutAllUserSessions);
+✅ Old tokens become invalid after use!
 ```
 
-### **3. Add System-Automatic Force Logout (Suspicious Detection)**
+## 📝 **Step 1: Update Session Repository**
 
-Add this to your `session.service.js` to automatically detect and force logout suspicious sessions:
+Add token reuse detection method:
 
 ```javascript
-// src/modules/sessions/session.service.js
+// src/modules/sessions/session.repository.js
 
-// Add this method to detect suspicious sessions
-async detectSuspiciousSessions(userId, currentSession) {
+// Add this method for token reuse detection
+async findByRefreshTokenWithVersion(refreshToken) {
   try {
-    console.log(`🔍 Checking for suspicious sessions for user: ${userId}`);
+    // Find session with this refresh token
+    const session = await this.collection().findOne({
+      refreshToken,
+      isActive: true,
+      expiresAt: { $gt: new Date() }
+    });
     
-    const user = await userRepository.findById(userId);
-    const activeSessions = await sessionRepository.findActiveByUser(userId);
-    
-    const suspiciousSessions = [];
-    
-    for (const session of activeSessions) {
-      // Skip current session
-      if (session.sessionId === currentSession?.sessionId) continue;
-      
-      const reasons = [];
-      
-      // Check 1: Impossible travel (same user, different locations in short time)
-      if (currentSession && session.location?.country !== currentSession.location?.country) {
-        const timeDiff = Math.abs(new Date(session.lastActive) - new Date(currentSession.lastActive)) / (1000 * 60); // minutes
-        
-        if (timeDiff < 60) { // Less than 1 hour between logins from different countries
-          reasons.push(`Impossible travel: ${session.location?.country} and ${currentSession.location?.country} within ${Math.round(timeDiff)} minutes`);
-        }
-      }
-      
-      // Check 2: Old device, new location
-      if (session.visitCount > 5 && session.location?.country !== user.lastKnownLocation?.country) {
-        reasons.push('Known device from new location');
-      }
-      
-      // Check 3: Multiple failed attempts before this session
-      if (session.failedAttempts > 3) {
-        reasons.push(`Multiple failed attempts: ${session.failedAttempts}`);
-      }
-      
-      // Check 4: Unusual user agent
-      const botDetected = deviceUtils.isBot(session.userAgent);
-      if (botDetected) {
-        reasons.push('Bot/crawler detected');
-      }
-      
-      // Check 5: VPN/Proxy detected (if you have that service)
-      if (session.ipType === 'vpn' || session.ipType === 'proxy') {
-        reasons.push('VPN/Proxy detected');
-      }
-      
-      if (reasons.length > 0) {
-        suspiciousSessions.push({
-          sessionId: session.sessionId,
-          deviceInfo: session.deviceInfo,
-          location: session.location,
-          reasons,
-          riskScore: reasons.length * 20 // 20 points per reason
-        });
-        
-        // Auto-force logout high-risk sessions
-        if (reasons.length >= 2) {
-          console.log(`⚠️ Auto-force logging out suspicious session: ${session.sessionId}`);
-          await this.forceLogoutSession(session.sessionId, userId, 'Suspicious activity detected');
-        }
-      }
-    }
-    
-    return suspiciousSessions;
+    return session;
   } catch (error) {
-    console.error('Error detecting suspicious sessions:', error);
-    return [];
+    console.error('Error finding session by refresh token:', error);
+    return null;
   }
 }
 
-// Force logout a session with reason
-async forceLogoutSession(sessionId, userId, reason = 'No reason provided') {
+// Check if a refresh token has been used before
+async isRefreshTokenReused(sessionId, currentRefreshToken) {
   try {
-    const session = await sessionRepository.findById(sessionId);
+    const session = await this.collection().findOne({ sessionId });
     
-    if (!session) {
-      throw new Error('Session not found');
-    }
+    if (!session) return false;
     
-    // Deactivate the session
-    await sessionRepository.deactivate(sessionId);
-    
-    // Log the force logout
-    console.log(`🔒 Auto force logout: Session ${sessionId} for user ${userId} - Reason: ${reason}`);
-    
-    // You could also send a notification to the user
-    // await notificationService.send(userId, 'Session terminated', `Your session was terminated due to: ${reason}`);
-    
-    return true;
+    // If the stored refresh token is different from the one provided,
+    // it means this token was already rotated out
+    return session.refreshToken !== currentRefreshToken;
   } catch (error) {
-    console.error('Error force logging out session:', error);
+    console.error('Error checking token reuse:', error);
     return false;
   }
 }
 
-// Run suspicious session detection on login
-async checkForSuspiciousActivity(userId, newSession) {
+// Add method to revoke all sessions for a user (security measure)
+async revokeAllUserSessions(userId, reason = 'Security: Token reuse detected') {
   try {
-    const suspicious = await this.detectSuspiciousSessions(userId, newSession);
+    const result = await this.collection().updateMany(
+      { userId: new ObjectId(userId), isActive: true },
+      { 
+        $set: { 
+          isActive: false, 
+          isValid: false,
+          terminatedReason: reason,
+          terminatedAt: new Date()
+        } 
+      }
+    );
     
-    if (suspicious.length > 0) {
-      console.log(`⚠️ Found ${suspicious.length} suspicious sessions for user ${userId}`);
-      
-      // Send alert to user's current session
-      // You would need WebSocket integration here
-      
-      return suspicious;
+    console.log(`🔒 Revoked ${result.modifiedCount} sessions for user ${userId} - Reason: ${reason}`);
+    return result.modifiedCount;
+  } catch (error) {
+    console.error('Error revoking user sessions:', error);
+    return 0;
+  }
+}
+```
+
+## 📝 **Step 2: Update Session Service with Rotation Logic**
+
+```javascript
+// src/modules/sessions/session.service.js
+
+// Update the refreshTokens method
+async refreshTokens(refreshToken) {
+  try {
+    console.log('🔄 Processing refresh token rotation...');
+    
+    // 1. Verify refresh token signature
+    const decoded = tokenUtils.verifyRefreshToken(refreshToken);
+    
+    // 2. Find session with this refresh token
+    const session = await sessionRepository.findByRefreshToken(refreshToken);
+    
+    if (!session) {
+      console.log('❌ Session not found with refresh token');
+      throw new Error('Invalid refresh token');
     }
     
-    return [];
+    // 3. Check if session is active
+    if (!session.isActive || session.expiresAt < new Date()) {
+      throw new Error('Session expired');
+    }
+    
+    // 4. 🔐 CRITICAL: Check for token reuse (stolen token detection)
+    const isReused = await sessionRepository.isRefreshTokenReused(
+      session.sessionId, 
+      refreshToken
+    );
+    
+    if (isReused) {
+      // 🚨 SECURITY ALERT: Token reuse detected!
+      console.log(`🚨 TOKEN REUSE DETECTED! Session: ${session.sessionId}, User: ${session.userId}`);
+      console.log(`⚠️ Possible token theft - revoking ALL sessions for this user!`);
+      
+      // Revoke ALL sessions for this user
+      await sessionRepository.revokeAllUserSessions(
+        session.userId,
+        'Token reuse detected - possible theft'
+      );
+      
+      // Send security alert (if you have WebSocket setup)
+      if (socketServer && socketServer.io) {
+        socketServer.io.to(`user:${session.userId}`).emit('security-alert', {
+          type: 'TOKEN_THEFT_DETECTED',
+          message: '⚠️ CRITICAL: Your account may be compromised! All sessions have been terminated. Please login again immediately.',
+          severity: 'HIGH',
+          timestamp: new Date().toISOString(),
+          action: 'force_relogin'
+        });
+      }
+      
+      throw new Error('Security alert: Token reuse detected. Please login again.');
+    }
+    
+    // 5. Generate NEW tokens (rotate!)
+    const { accessToken, refreshToken: newRefreshToken } = 
+      tokenUtils.generateTokens(decoded.userId, session.sessionId);
+    
+    // 6. Update session with new tokens (old refresh token becomes invalid)
+    await sessionRepository.updateTokens(
+      session.sessionId,
+      accessToken,
+      newRefreshToken
+    );
+    
+    // 7. Update last activity
+    await sessionRepository.updateActivity(session.sessionId);
+    
+    console.log(`✅ Tokens rotated successfully for session: ${session.sessionId}`);
+    
+    return {
+      accessToken,
+      refreshToken: newRefreshToken,
+      expiresAt: session.expiresAt,
+      rotated: true,
+      version: (session.tokenVersion || 0) + 1
+    };
+    
   } catch (error) {
-    console.error('Error checking suspicious activity:', error);
+    console.error('Error refreshing tokens:', error);
+    throw error;
+  }
+}
+
+// Add method to track token versions (optional but good)
+async incrementTokenVersion(sessionId) {
+  try {
+    await sessionRepository.collection().updateOne(
+      { sessionId },
+      { $inc: { tokenVersion: 1 } }
+    );
+  } catch (error) {
+    console.error('Error incrementing token version:', error);
+  }
+}
+```
+
+## 📝 **Step 3: Update Session Repository Schema**
+
+Add token version tracking to your session creation:
+
+```javascript
+// In session.repository.js - update the create method
+
+async create(sessionData) {
+  try {
+    console.log('📝 Creating session in database...');
+    
+    const session = {
+      ...sessionData,
+      deviceInfo: {
+        type: sessionData.deviceInfo?.type || 'unknown',
+        os: sessionData.deviceInfo?.os || 'unknown',
+        osVersion: sessionData.deviceInfo?.osVersion || 'unknown',
+        browser: sessionData.deviceInfo?.browser || 'unknown',
+        browserVersion: sessionData.deviceInfo?.browserVersion || 'unknown',
+        model: sessionData.deviceInfo?.model || 'unknown',
+        vendor: sessionData.deviceInfo?.vendor || 'unknown',
+        isMobile: sessionData.deviceInfo?.isMobile || false,
+        isTablet: sessionData.deviceInfo?.isTablet || false,
+        isDesktop: sessionData.deviceInfo?.isDesktop || true,
+      },
+
+      location: {
+        country: sessionData.location?.country || 'unknown',
+        countryCode: sessionData.location?.countryCode || 'unknown',
+        city: sessionData.location?.city || 'unknown',
+        region: sessionData.location?.region || 'unknown',
+        timezone: sessionData.location?.timezone || 'unknown',
+        latitude: sessionData.location?.latitude || null,
+        longitude: sessionData.location?.longitude || null,
+      },
+
+      ipAddress: sessionData.ipAddress || 'unknown',
+      ipType: sessionData.ipType || 'unknown',
+
+      createdAt: new Date(),
+      lastActive: new Date(),
+      expiresAt: sessionData.expiresAt,
+
+      isActive: true,
+      isValid: true,
+
+      isTrusted: false,
+      trustScore: 0,
+      firstSeen: new Date(),
+      visitCount: 1,
+      
+      // 🔄 NEW: Token tracking fields
+      tokenVersion: 1,  // Track how many times token has been rotated
+      lastTokenRefresh: new Date(),  // Last time token was refreshed
+      refreshCount: 0,  // How many times this session has been refreshed
+    };
+
+    const result = await this.collection().insertOne(session);
+    console.log('✅ Session created with ID:', result.insertedId);
+    return {
+      _id: result.insertedId,
+      ...sessionData
+    };
+  } catch (error) {
+    console.error('❌ Error creating session:', error);
+    throw new Error('Failed to create session');
+  }
+}
+
+// Add method to get token refresh history
+async getTokenRefreshHistory(sessionId, limit = 10) {
+  try {
+    const session = await this.collection().findOne(
+      { sessionId },
+      { projection: { refreshHistory: 1 } }
+    );
+    return session?.refreshHistory || [];
+  } catch (error) {
+    console.error('Error getting refresh history:', error);
     return [];
   }
 }
 ```
 
-### **4. Add Client Commands for Force Logout**
-
-Add these to your `index.js` client:
+## 📝 **Step 4: Update Token Utils with Version Support**
 
 ```javascript
-// In handleCommand function, add these cases:
+// src/utils/token.utils.js
 
-case '/force-logout':
-    if (parts.length > 1) {
-        await forceLogoutSession(parts[1]);
-    } else {
-        console.log('❌ Please provide a session ID. Usage: /force-logout <sessionId>');
+generateTokens(userId, sessionId, version = 1) {
+  const accessToken = jwt.sign(
+    {
+      userId,
+      sessionId,
+      type: 'access',
+      version  // Add version to token
+    },
+    authConfig.accessToken.secret,
+    {
+      expiresIn: authConfig.accessToken.expiresIn,
+      algorithm: authConfig.accessToken.algorithm
     }
-    break;
+  );
 
-case '/suspicious':
-    await checkSuspiciousSessions();
-    break;
-
-// Add these functions:
-
-const forceLogoutSession = async (sessionId) => {
-    if (!accessToken) {
-        console.log('❌ You need to login first');
-        return;
+  const refreshToken = jwt.sign(
+    {
+      userId,
+      sessionId,
+      type: 'refresh',
+      version  // Add version to refresh token
+    },
+    authConfig.refreshToken.secret,
+    {
+      expiresIn: authConfig.refreshToken.expiresIn,
+      algorithm: authConfig.refreshToken.algorithm,
     }
-    
-    console.log(`🔒 Force logging out session: ${sessionId}...`);
+  );
+  
+  return { accessToken, refreshToken };
+}
+
+// Add method to verify token version
+verifyTokenVersion(token, expectedVersion) {
+  try {
+    const decoded = this.verifyAccessToken(token);
+    if (decoded.version !== expectedVersion) {
+      throw new Error('Token version mismatch');
+    }
+    return decoded;
+  } catch (error) {
+    throw new Error('Invalid token version');
+  }
+}
+```
+
+## 📝 **Step 5: Add Client-Side Token Refresh Handling**
+
+Update your client's `refreshAccessToken` function:
+
+```javascript
+// In index.js
+
+const refreshAccessToken = async () => {
+    if (!refreshToken) {
+        console.log('❌ No refresh token available');
+        return false;
+    }
     
     try {
-        const response = await axios.post(`${BASE_URL}/sessions/${sessionId}/force-logout`, {}, {
-            headers: { Authorization: `Bearer ${accessToken}` }
+        console.log('🔄 Attempting to refresh token (with rotation)...');
+        
+        const response = await axios.post(`${BASE_URL}/refresh`, {
+            refreshToken: refreshToken
         });
         
-        console.log(`✅ ${response.data.message}`);
-        await listSessions();
-    } catch (err) {
-        console.log('❌ Failed to force logout session:', err.response?.data?.error || err.message);
-    }
-};
-
-const checkSuspiciousSessions = async () => {
-    if (!accessToken) {
-        console.log('❌ You need to login first');
-        return;
-    }
-    
-    console.log('🔍 Checking for suspicious sessions...');
-    
-    try {
-        const response = await axios.get(`${BASE_URL}/sessions/suspicious`, {
-            headers: { Authorization: `Bearer ${accessToken}` }
-        });
+        // Store NEW tokens
+        accessToken = response.data.accessToken;
         
-        const sessions = response.data.data;
-        
-        if (sessions.length === 0) {
-            console.log('✅ No suspicious sessions found');
+        // IMPORTANT: Store the NEW refresh token
+        if (response.data.refreshToken) {
+            refreshToken = response.data.refreshToken;
+            console.log('✅ New refresh token received (rotation successful)');
         } else {
-            console.log('\n' + '━'.repeat(60));
-            console.log('⚠️ SUSPICIOUS SESSIONS FOUND');
-            console.log('━'.repeat(60));
-            
-            sessions.forEach(session => {
-                console.log(`\n🔴 Session ID: ${session.sessionId}`);
-                console.log(`   Device: ${session.deviceInfo?.type} · ${session.deviceInfo?.browser}`);
-                console.log(`   Location: ${session.location?.city}, ${session.location?.country}`);
-                console.log(`   Risk Score: ${session.riskScore}/100`);
-                console.log('   Reasons:');
-                session.reasons.forEach(reason => {
-                    console.log(`     • ${reason}`);
-                });
-            });
-            console.log('━'.repeat(60) + '\n');
+            console.log('⚠️ No new refresh token received - rotation may not be enabled');
         }
+        
+        console.log('✅ Token refreshed successfully!');
+        console.log('New access token:', accessToken.substring(0, 20) + '...');
+        
+        // Update session info
+        if (response.data.expiresAt) {
+            console.log(`New token expires at: ${new Date(response.data.expiresAt).toLocaleString()}`);
+        }
+        
+        return true;
+        
     } catch (err) {
-        console.log('❌ Failed to check suspicious sessions:', err.response?.data?.error || err.message);
+        console.error('❌ Failed to refresh token:', err.response?.data?.error || err.message);
+        
+        // Check for security alert (token theft detection)
+        if (err.response?.data?.error?.includes('Security alert') || 
+            err.response?.data?.error?.includes('token reuse')) {
+            console.log('\n🔐 SECURITY ALERT: Possible token theft detected!');
+            console.log('All sessions have been terminated for security.');
+            console.log('Please login again.\n');
+            cleanup();
+            menu();
+        } else if (err.response?.status === 401) {
+            console.log('⚠️ Session expired. Please login again.');
+            cleanup();
+            menu();
+        }
+        
+        return false;
     }
 };
 ```
 
-### **5. Update Help Command**
-
-Add the new commands to your help menu:
+## 📝 **Step 6: Add Security Alert Handler in Client**
 
 ```javascript
-case '/help':
-    console.log('\n' + '━'.repeat(60));
-    console.log('📋 AVAILABLE COMMANDS');
-    console.log('━'.repeat(60));
-    console.log('  /help              - Show this help');
-    console.log('  /exit              - Exit to main menu');
-    console.log('  /quit              - Exit application');
-    console.log('\n📱 CHAT COMMANDS:');
-    console.log('  /join [room]       - Join a room');
-    console.log('  /personal          - List personal chats');
-    console.log('  /groups            - List group chats');
-    console.log('  /users             - Show users in current chat');
-    console.log('  /clear             - Clear screen');
-    console.log('\n🔐 SESSION COMMANDS:');
-    console.log('  /devices           - List all active devices');
-    console.log('  /devices details <id> - Show device details');
-    console.log('  /devices trust <id>   - Mark device as trusted');
-    console.log('  /logout <id>       - Logout specific device');
-    console.log('  /logout-other      - Logout all other devices');
-    console.log('  /force-logout <id> - Force logout a session');
-    console.log('  /suspicious        - Check for suspicious sessions');
-    console.log('  /cleanup           - Clean up old sessions');
-    console.log('  /cleanup-all       - Clean up ALL other sessions');
-    console.log('  /limits            - Show rate limit status');
-    console.log('  /token             - Show token information');
-    console.log('━'.repeat(60) + '\n');
-    break;
+// In index.js - update your security alert handler
+
+socket.on('security-alert', (data) => {
+    console.log('\n' + '🔐'.repeat(20));
+    
+    let icon = '🔐';
+    if (data.type === 'NEW_DEVICE_LOGIN') icon = '🆕';
+    if (data.type === 'FORCE_LOGOUT') icon = '⚠️';
+    if (data.type === 'SESSION_TERMINATED') icon = '🔚';
+    if (data.type === 'TOKEN_THEFT_DETECTED') {
+        icon = '🚨';
+        console.log('🚨 CRITICAL SECURITY ALERT!');
+    }
+    
+    console.log(`${icon} SECURITY ALERT: ${data.type}`);
+    console.log('🔐'.repeat(20));
+    console.log(data.message);
+    
+    if (data.device) console.log(`Device: ${data.device}`);
+    if (data.location) console.log(`Location: ${data.location}`);
+    if (data.time) console.log(`Time: ${data.time}`);
+    if (data.severity === 'HIGH') {
+        console.log('\n⚠️ Action required: Please login again immediately!');
+        // Force logout on high severity alerts
+        setTimeout(() => {
+            console.log('Force logging out for security...');
+            cleanup();
+            menu();
+        }, 3000);
+    }
+    
+    console.log('🔐'.repeat(20) + '\n');
+    
+    if (inChat) {
+        rl.prompt();
+    }
+});
 ```
 
-## 🚀 **Summary of What You Have vs What's Added**
+## 📊 **How It Works - Complete Flow**
 
-| Feature | Status | Command/Endpoint |
-|---------|--------|------------------|
-| Terminate specific session | ✅ Already have | `/logout <id>` or `DELETE /sessions/:id` |
-| Logout all other devices | ✅ Already have | `/logout-other` or `POST /sessions/logout-all` |
-| Force logout suspicious | ✅ Added | `/force-logout <id>` |
-| Auto-detect suspicious | ✅ Added | Automatic on login |
-| Check suspicious manually | ✅ Added | `/suspicious` |
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                    REFRESH TOKEN ROTATION FLOW                   │
+└─────────────────────────────────────────────────────────────────┘
 
-The remote logout feature is now complete with automatic suspicious session detection!
+1. User logs in
+   ├── Session created with refreshToken = "abc123"
+   └── tokenVersion = 1
+
+2. After 14 minutes, client requests refresh
+   ├── Sends refreshToken = "abc123"
+   ├── Server validates token
+   ├── Checks for token reuse (none)
+   ├── Generates NEW tokens
+   │   ├── accessToken = "new_access"
+   │   └── refreshToken = "xyz789"  ← NEW!
+   ├── Updates database
+   │   └── session.refreshToken = "xyz789"
+   └── Returns new tokens to client
+
+3. If hacker tries to use old "abc123":
+   ├── Server finds session with refreshToken = "xyz789"
+   ├── Compares provided token "abc123" with stored "xyz789"
+   ├── MISMATCH DETECTED! 🚨
+   ├── Revokes ALL sessions for user
+   ├── Sends security alert to all active devices
+   └── Returns error: "Security alert: Token reuse detected"
+```
+
+## ✅ **Benefits of Token Rotation**
+
+| Security Benefit | How It Works |
+|-----------------|--------------|
+| **Stolen token detection** | Old tokens become invalid after first use |
+| **Immediate revocation** | Token reuse triggers full account lockdown |
+| **Audit trail** | Track how many times each session was refreshed |
+| **Compromise mitigation** | Hacker's access is terminated immediately |
+| **User notification** | Real-time alerts on suspicious activity |
+
+## 🚀 **Testing Your Token Rotation**
+
+1. **Login normally**
+2. **Wait 14 minutes** (or manually trigger refresh)
+3. **Check that new refresh token is received**
+4. **Try using old refresh token** (if you saved it) - should trigger security alert
+
+Your refresh token rotation is now complete! 🎉

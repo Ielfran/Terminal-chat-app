@@ -11,6 +11,8 @@ import { ObjectId } from 'mongodb';
 
 class SessionService {
 
+  // In session.service.js - createSession method
+
   async createSession(userId, req) {
     try {
       console.log(`Creating session for user: ${userId}`);
@@ -18,19 +20,19 @@ class SessionService {
       // Check concurrent session limit
       const activeCount = await sessionRepository.countActiveByUser(userId);
       console.log(`Active sessions for user: ${activeCount}`);
-      
+
       const maxConcurrent = process.env.MAX_CONCURRENT_SESSIONS || 5;
-      
+
       if (activeCount >= maxConcurrent) {
         throw new Error(`Maximum ${maxConcurrent} concurrent sessions allowed`);
       }
 
       // Get IP address FIRST (needed for location and fingerprint)
       const ipAddress = deviceUtils.getClientIp(req);
-      
+
       // Get location from IP
       const location = geoUtils.getLocationFromIP(ipAddress);
-      
+
       // Parse device info
       console.log('Parsing user agent...');
       const deviceInfo = deviceUtils.parseUserAgent(req.headers['user-agent']);
@@ -41,25 +43,28 @@ class SessionService {
 
       // Get user for device tracking
       const user = await userRepository.findById(userId);
-      
+
       // Check if this is a known device
       const knownDevice = user?.knownDevices?.find(d => d.fingerprint === fingerprint.fingerprint);
-      
+
       const isNewDevice = !knownDevice;
       const trustScore = fingerprintUtils.calculateTrustScore(knownDevice?.locations || []);
 
+      // Determine token version (increment for each new session or refresh)
+      const tokenVersion = (knownDevice?.tokenVersion || 0) + 1;
+
       // If new device, update user's known devices
       if (isNewDevice) {
-          if (socketServer && socketServer.io) {
-            socketServer.io.to(`user:${userId}`).emit('security-alert', {
-              type: 'NEW_DEVICE_LOGIN',
-              message: `New device logged into your account`,
-              device: deviceUtils.getDeviceSummary(deviceInfo),
-              location: `${location.city}, ${location.country}`,
-              time: new Date().toLocaleString(),
-              trustScore: trustScore
-            });
-          }
+        if (socketServer && socketServer.io) {
+          socketServer.io.to(`user:${userId}`).emit('security-alert', {
+            type: 'NEW_DEVICE_LOGIN',
+            message: `New device logged into your account`,
+            device: deviceUtils.getDeviceSummary(deviceInfo),
+            location: `${location.city}, ${location.country}`,
+            time: new Date().toLocaleString(),
+            trustScore: trustScore
+          });
+        }
         await userRepository.addKnownDevice(userId, {
           fingerprint: fingerprint.fingerprint,
           deviceInfo: deviceInfo,
@@ -88,9 +93,10 @@ class SessionService {
 
       // Generate session ID
       const sessionId = tokenUtils.generateSessionId();
+
+      // Generate tokens with version
       
-      // Generate tokens
-      const { accessToken, refreshToken } = tokenUtils.generateTokens(userId, sessionId);
+      const { accessToken, refreshToken } = tokenUtils.generateTokens(userId, sessionId, tokenVersion);
 
       // Calculate expiry (7 days default)
       const expiresAt = new Date();
@@ -120,10 +126,11 @@ class SessionService {
         isTrusted: knownDevice?.isTrusted || false,
         trustScore: trustScore,
         firstSeen: knownDevice?.firstSeen || new Date(),
-        visitCount: (knownDevice?.visitCount || 0) + 1
+        visitCount: (knownDevice?.visitCount || 0) + 1,
+        tokenVersion: tokenVersion,  // ← Add token version
       });
 
-      console.log(`Session created: ${sessionId} (New device: ${isNewDevice})`);
+      console.log(`Session created: ${sessionId} (New device: ${isNewDevice}, Version: ${tokenVersion})`);
 
       return {
         sessionId: session.sessionId,
@@ -133,14 +140,15 @@ class SessionService {
         deviceInfo,
         location,
         isNewDevice,
-        trustScore
+        trustScore,
+        tokenVersion
       };
     } catch (error) {
       console.error('Error creating session:', error);
       throw error;
     }
   }
-
+  
   // Send alert for new device
   async sendNewDeviceAlert(user, deviceInfo, location) {
     try {
@@ -196,44 +204,90 @@ class SessionService {
       throw new Error('Invalid session');
     }
   }
-
-  // Refresh access token using refresh token
+  
   async refreshTokens(refreshToken) {
     try {
-      // Verify refresh token
+       // 1. Verify signature first
       const decoded = tokenUtils.verifyRefreshToken(refreshToken);
-      
-      // Find session
-      const session = await sessionRepository.findByRefreshToken(refreshToken);
-      
-      if (!session) {
-        throw new Error('Session not found');
+        
+      // 2. Look up session by sessionId from the token payload (not by RT value)
+      //    This finds the session even if the RT was already rotated out
+      const session = await sessionRepository.findById(decoded.sessionId);
+        
+      if (!session || !session.isActive || session.expiresAt < new Date()) {
+        throw new Error('Session not found or expired');
+      }
+    
+      // 3. NOW check for reuse — comparing incoming RT vs what's stored
+      const isReused = await sessionRepository.isRefreshTokenReused(
+        session.sessionId,
+        refreshToken
+      );
+
+      if (isReused) {
+        // 🚨 SECURITY ALERT: Token reuse detected!
+        console.log(`🚨 TOKEN REUSE DETECTED! Session: ${session.sessionId}, User: ${session.userId}`);
+        console.log(`⚠️ Possible token theft - revoking ALL sessions for this user!`);
+
+        // Revoke ALL sessions for this user
+        await sessionRepository.revokeAllUserSessions(
+          session.userId,
+          'Token reuse detected - possible theft'
+        );
+
+        // Send security alert (if you have WebSocket setup)
+        if (socketServer && socketServer.io) {
+          socketServer.io.to(`user:${session.userId}`).emit('security-alert', {
+            type: 'TOKEN_THEFT_DETECTED',
+            message: '⚠️ CRITICAL: Your account may be compromised! All sessions have been terminated. Please login again immediately.',
+            severity: 'HIGH',
+            timestamp: new Date().toISOString(),
+            action: 'force_relogin'
+          });
+        }
+
+        throw new Error('Security alert: Token reuse detected. Please login again.');
       }
 
-      // Check if session is active
-      if (!session.isActive || session.expiresAt < new Date()) {
-        throw new Error('Session expired');
-      }
-
-      // Generate new tokens
+      // 5. Generate NEW tokens (rotate!)
       const { accessToken, refreshToken: newRefreshToken } = 
         tokenUtils.generateTokens(decoded.userId, session.sessionId);
 
-      // Update session with new tokens
+      // 6. Update session with new tokens (old refresh token becomes invalid)
       await sessionRepository.updateTokens(
         session.sessionId,
         accessToken,
         newRefreshToken
       );
 
+      // 7. Update last activity
+      await sessionRepository.updateActivity(session.sessionId);
+
+      console.log(`✅ Tokens rotated successfully for session: ${session.sessionId}`);
+
       return {
         accessToken,
         refreshToken: newRefreshToken,
-        expiresAt: session.expiresAt
+        expiresAt: session.expiresAt,
+        rotated: true,
+        version: (session.tokenVersion || 0) + 1
       };
+
     } catch (error) {
       console.error('Error refreshing tokens:', error);
-      throw new Error('Invalid refresh token');
+      throw error;
+    }
+  }
+
+  // Add method to track token versions (optional but good)
+  async incrementTokenVersion(sessionId) {
+    try {
+      await sessionRepository.collection().updateOne(
+        { sessionId },
+        { $inc: { tokenVersion: 1 } }
+      );
+    } catch (error) {
+      console.error('Error incrementing token version:', error);
     }
   }
 

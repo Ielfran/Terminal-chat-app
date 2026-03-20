@@ -1,4 +1,3 @@
-// src/modules/sessions/session.repository.js
 import db from '../../config/db.js'; // Make sure path is correct
 import { ObjectId } from 'mongodb';
 
@@ -22,38 +21,39 @@ class SessionRepository
     };
   }
 
-  async create(sessionData)
-  {
+  
+  // In session.repository.js - update the create method
+  async create(sessionData) {
     try {
       console.log('📝 Creating session in database...');
-      
+
       const session = {
         ...sessionData,
         deviceInfo: {
-          type            : sessionData.deviceInfo?.type            || 'unknown',
-          os              : sessionData.deviceInfo?.os              || 'unknown',
-          osVersion       : sessionData.deviceInfo?.osVersion       || 'unknown',
-          browser         : sessionData.deviceInfo?.browser         || 'unknown',
-          browserVersion  : sessionData.deviceInfo?.browserVersion  || 'unknown',
-          model           : sessionData.deviceInfo?.model           || 'unknown',
-          vendor          : sessionData.deviceInfo?.vendor          || 'unknown',
-          isMobile        : sessionData.deviceInfo?.isMobile        || 'unknown',
-          isTablet        : sessionData.deviceInfo?.isTablet        || 'unknown',
-          isDesktop       : sessionData.deviceInfo?.isDesktop       || 'unknown',
+          type: sessionData.deviceInfo?.type || 'unknown',
+          os: sessionData.deviceInfo?.os || 'unknown',
+          osVersion: sessionData.deviceInfo?.osVersion || 'unknown',
+          browser: sessionData.deviceInfo?.browser || 'unknown',
+          browserVersion: sessionData.deviceInfo?.browserVersion || 'unknown',
+          model: sessionData.deviceInfo?.model || 'unknown',
+          vendor: sessionData.deviceInfo?.vendor || 'unknown',
+          isMobile: sessionData.deviceInfo?.isMobile || false,
+          isTablet: sessionData.deviceInfo?.isTablet || false,
+          isDesktop: sessionData.deviceInfo?.isDesktop || true,
         },
 
         location: {
-          country:      sessionData.location?.country     || 'unknown',
-          countryCode:  sessionData.location?.countryCode || 'unknown',
-          city:         sessionData.location?.city        || 'unknown',
-          region:       sessionData.location?.region      || 'unknown',
-          timezone:     sessionData.location?.timezone    || 'unknown',
-          latitude:     sessionData.location?.latitude    || null,
-          longitude:    sessionData.location?.longitude   || null,
+          country: sessionData.location?.country || 'unknown',
+          countryCode: sessionData.location?.countryCode || 'unknown',
+          city: sessionData.location?.city || 'unknown',
+          region: sessionData.location?.region || 'unknown',
+          timezone: sessionData.location?.timezone || 'unknown',
+          latitude: sessionData.location?.latitude || null,
+          longitude: sessionData.location?.longitude || null,
         },
 
-        ipAddress : sessionData.ipAddress || 'unknown',
-        ipType : sessionData.ipType || 'unknown',
+        ipAddress: sessionData.ipAddress || 'unknown',
+        ipType: sessionData.ipType || 'unknown',
 
         createdAt: new Date(),
         lastActive: new Date(),
@@ -66,6 +66,11 @@ class SessionRepository
         trustScore: 0,
         firstSeen: new Date(),
         visitCount: 1,
+
+        // 🔄 Token tracking fields
+        tokenVersion: sessionData.tokenVersion || 1,  // Track token version
+        lastTokenRefresh: new Date(),  // Last time token was refreshed
+        refreshCount: 0,  // How many times this session has been refreshed
       };
 
       const result = await this.collection().insertOne(session);
@@ -79,7 +84,8 @@ class SessionRepository
       throw new Error('Failed to create session');
     }
   }
-  
+
+
   async findActiveByUserWithDetails(userId)
   {
     try {
@@ -313,6 +319,77 @@ class SessionRepository
     } catch (error) {
       console.error('Error finding sessions by ID:', error);
       return null;
+    }
+  }
+
+  async findByRefreshTokenWithVersion(refreshToken) {
+    try {
+      // Find session with this refresh token
+      const session = await this.collection().findOne({
+        refreshToken,
+        isActive: true,
+        expiresAt: { $gt: new Date() }
+      });
+
+      return session;
+    } catch (error) {
+      console.error('Error finding session by refresh token:', error);
+      return null;
+    }
+  }
+
+  // Check if a refresh token has been used before
+  async isRefreshTokenReused(sessionId, currentRefreshToken) {
+    try {
+      const session = await this.collection().findOne({ sessionId });
+
+      if (!session) return false;
+
+      if (session.refreshToken !== incomingRefreshToken) {
+        return true;  // ← theft detected
+      }
+
+      return false;
+    } catch (error) {
+      console.error('Error checking token reuse:', error);
+      return false;
+    }
+  }
+
+  // Add method to revoke all sessions for a user (security measure)
+  async revokeAllUserSessions(userId, reason = 'Security: Token reuse detected') {
+    try {
+      const result = await this.collection().updateMany(
+        { userId: new ObjectId(userId), isActive: true },
+        { 
+          $set: { 
+            isActive: false, 
+            isValid: false,
+            terminatedReason: reason,
+            terminatedAt: new Date()
+          } 
+        }
+      );
+
+      console.log(`🔒 Revoked ${result.modifiedCount} sessions for user ${userId} - Reason: ${reason}`);
+      return result.modifiedCount;
+    } catch (error) {
+      console.error('Error revoking user sessions:', error);
+      return 0;
+    }
+  }
+  
+  // Add method to get token refresh history
+  async getTokenRefreshHistory(sessionId, limit = 10) {
+    try {
+      const session = await this.collection().findOne(
+        { sessionId },
+        { projection: { refreshHistory: 1 } }
+      );
+      return session?.refreshHistory || [];
+    } catch (error) {
+      console.error('Error getting refresh history:', error);
+      return [];
     }
   }
 

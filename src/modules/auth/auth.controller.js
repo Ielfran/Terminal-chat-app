@@ -1,5 +1,6 @@
 import authService from './auth.service.js';
 import socketServer from '../../config/socket.js';
+import sessionService from '../sessions/session.service.js';
 
 export const register = async (req, res) => {
   try {
@@ -58,7 +59,7 @@ export const login = async (req, res) => {
     
     const result = await authService.login(trimmedUsername, password, req);
 
-    // Set refresh token as HTTP-only cookie
+    // Set refresh token as HTTP-only cookie for browser clients
     if (result.refreshToken) {
       res.cookie('refreshToken', result.refreshToken, {
         httpOnly: true,
@@ -68,13 +69,18 @@ export const login = async (req, res) => {
       });
     }
 
-    // Don't send refresh token in body if using cookie
-    const { refreshToken, ...responseData } = result;
-
     console.log(`✅ Login successful for user: ${trimmedUsername}`);
+
+    // FIX: Include refreshToken in body so terminal/non-browser clients can store it.
+    // Browser clients should rely on the httpOnly cookie instead.
     res.json({
       message: 'Login successful',
-      ...responseData
+      token: result.token,
+      accessToken: result.accessToken,
+      refreshToken: result.refreshToken,   // ← was stripped before; now included
+      sessionId: result.sessionId,
+      expiresAt: result.expiresAt,
+      user: result.user
     });
   } catch (err) {
     console.error('❌ Login error:', err.message);
@@ -117,7 +123,7 @@ export const refresh = async (req, res) => {
 
     const result = await authService.refreshToken(refreshToken);
 
-    // Update cookie if using
+    // Update HTTP-only cookie with the newly rotated refresh token
     if (result.refreshToken) {
       res.cookie('refreshToken', result.refreshToken, {
         httpOnly: true,
@@ -127,10 +133,14 @@ export const refresh = async (req, res) => {
       });
     }
 
+    // FIX: Return the rotated refreshToken in the body so terminal/non-browser
+    // clients can update their stored token and avoid false "token reuse" errors.
     res.json({
       message: 'Token refreshed successfully',
       accessToken: result.accessToken,
-      expiresAt: result.expiresAt
+      refreshToken: result.refreshToken,   // ← was missing before; caused token reuse cascade
+      expiresAt: result.expiresAt,
+      rotated: result.rotated
     });
   } catch (err) {
     res.status(401).json({ error: err.message });

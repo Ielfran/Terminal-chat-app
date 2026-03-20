@@ -1,9 +1,12 @@
 // src/modules/auth/auth.service.js
 import userRepository from '../user/user.repository.js';
 import sessionService from '../sessions/session.service.js';
-import authConfig from '../../config/auth.config.js'; // ADD THIS IMPORT
-import jwt from 'jsonwebtoken';
+import authConfig from '../../config/auth.config.js';
+import sessionRepository from '../sessions/session.repository.js';
+import deviceUtils from '../../utils/device.utils.js';
+
 import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
 
 // Remove these hardcoded values
 // const JWT_SECRET = process.env.JWT_SECRET || 'secret-key';

@@ -9,13 +9,14 @@ class TokenUtils
     return `sess_${crypto.randomBytes(16).toString('hex')}`;
   }
 
-  generateTokens(userId, sessionId)
+  generateTokens(userId, sessionId, version = 1)
   {
     const accessToken = jwt.sign(
       {
         userId,
         sessionId,
-        type: 'access'
+        type: 'access',
+        version
       },
       authConfig.accessToken.secret,  // Use config
       {
@@ -28,7 +29,8 @@ class TokenUtils
       {
         userId,
         sessionId,
-        type: 'refresh'
+        type: 'refresh',
+        version
       },
       authConfig.refreshToken.secret,  // Use config
       {
@@ -50,6 +52,19 @@ class TokenUtils
     }
   }
 
+  verifyTokenVersion(token, expectedVersion)
+  {
+    try {
+      const decoded = this.verifyAccessToken(token);
+      if (decoded.version !== expectedVersion) {
+        throw new Error('Token version mismatch');
+      }
+      return decoded;
+    } catch (error) {
+      throw new Error('Invalid token version');
+    }
+  }
+
   verifyRefreshToken(token)
   {
     try {
@@ -59,7 +74,7 @@ class TokenUtils
     } catch (error) {
       throw new Error('Invalid or expired refresh token');
     }
-  }
+  } 
 
   // Add this method for legacy token verification
   verifyLegacyToken(token)
