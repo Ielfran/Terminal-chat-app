@@ -3,7 +3,9 @@ import userRepository from '../user/user.repository.js';
 import sessionService from '../sessions/session.service.js';
 import authConfig from '../../config/auth.config.js';
 import sessionRepository from '../sessions/session.repository.js';
+import alertService from '../../services/alert.service.js';
 import deviceUtils from '../../utils/device.utils.js';
+import socketServer from '../../config/socket.js';
 
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
@@ -285,27 +287,6 @@ class AuthService
     }
   }
 
-
-  async forceLogoutSession(sessionId, userId, reason = 'No reason provided')
-  {
-    try {
-      const session = await sessionRepository.findById(sessionId);
-
-      if (!session) {
-        throw new Error('Session not found');
-      }
-
-      await sessionRepository.deactivate(sessionId);
-
-      console.log(`🔒 Auto force logout: Session ${sessionId} for user ${userId} - Reason: ${reason}`);
-      //notification and all
-      return true;
-    } catch (error) {
-      console.error('Error force logging out session:', error);
-      return false;
-    }
-  }
-
   async checkForSuspiciousActivity(userId, newSession)
   {
     try {
@@ -333,6 +314,99 @@ class AuthService
     } catch (error) {
       console.error('❌ Failed to terminate session:', error);
       throw error;
+    }
+  }
+    async forceLogoutSession(sessionId, userId, reason = 'No reason provided') {
+    try {
+      const session = await sessionRepository.findById(sessionId);
+
+      if (!session) {
+        throw new Error('Session not found');
+      }
+
+      const user = await userRepository.findById(userId);
+      
+      // 🔔 Send force logout alert
+      const alert = alertService.forceLogoutAlert(session, user?.username || 'System', reason);
+      alertService.sendToSession(sessionId, alert);
+
+      await sessionRepository.deactivate(sessionId);
+
+      console.log(`🔒 Force logout: Session ${sessionId} for user ${userId} - Reason: ${reason}`);
+      return true;
+    } catch (error) {
+      console.error('Error force logging out session:', error);
+      return false;
+    }
+  }
+
+  async detectSuspiciousSessions(userId, currentSession) {
+    try {
+      console.log(`🔍 Checking for suspicious sessions for user: ${userId}`);
+      
+      const user = await userRepository.findById(userId);
+      const activeSessions = await sessionRepository.findActiveByUser(userId);
+      
+      const suspiciousSessions = [];
+      
+      for (const session of activeSessions) {
+        if (session.sessionId === currentSession?.sessionId) continue;
+        
+        const reasons = [];
+        
+        if (currentSession && session.location?.country !== currentSession.location?.country) {
+          const timeDiff = Math.abs(new Date(session.lastActive) - new Date(currentSession.lastActive)) / (1000 * 60);
+          if (timeDiff < 60) {
+            reasons.push(`Impossible travel: ${session.location?.country} and ${currentSession.location?.country} within ${Math.round(timeDiff)} minutes`);
+          }
+        }
+        
+        if (session.visitCount > 5 && session.location?.country !== user?.lastKnownLocation?.country) {
+          reasons.push('Known device from new location');
+        }
+        
+        if (session.failedAttempts > 3) {
+          reasons.push(`Multiple failed attempts: ${session.failedAttempts}`);
+        }
+        
+        const botDetected = deviceUtils.isBot(session.userAgent);
+        if (botDetected) {
+          reasons.push('Bot/crawler detected');
+        }
+        
+        if (reasons.length > 0) {
+          suspiciousSessions.push({
+            sessionId: session.sessionId,
+            deviceInfo: session.deviceInfo,
+            location: session.location,
+            reasons,
+            riskScore: reasons.length * 20
+          });
+          
+          // 🔔 Send suspicious activity alert
+          if (reasons.length >= 1) {
+            const alert = alertService.suspiciousActivityAlert({
+              sessionId: session.sessionId,
+              deviceInfo: session.deviceInfo,
+              location: session.location,
+              reasons,
+              riskScore: reasons.length * 20
+            });
+            alertService.sendToUser(userId, alert);
+          }
+          
+          // Auto-force logout high-risk sessions
+          if (reasons.length >= 2) {
+            console.log(`⚠️ Auto-force logging out suspicious session: ${session.sessionId}`);
+            await this.forceLogoutSession(session.sessionId, userId, 'Suspicious activity detected');
+          }
+        }
+      }
+      
+      return suspiciousSessions;
+    } catch (error) {
+      console.error('Error detecting suspicious sessions:', error);
+      return [];
     }
   }
 }

@@ -7,6 +7,7 @@ import fingerprintUtils from '../../utils/fingerprint.utils.js';
 import deviceUtils from '../../utils/device.utils.js';
 import authConfig from '../../config/auth.config.js';
 import socketServer from '../../config/socket.js';
+import alertService from '../../services/alert.service.js'; 
 import { ObjectId } from 'mongodb';
 
 class SessionService {
@@ -56,14 +57,8 @@ class SessionService {
       // If new device, update user's known devices
       if (isNewDevice) {
         if (socketServer && socketServer.io) {
-          socketServer.io.to(`user:${userId}`).emit('security-alert', {
-            type: 'NEW_DEVICE_LOGIN',
-            message: `New device logged into your account`,
-            device: deviceUtils.getDeviceSummary(deviceInfo),
-            location: `${location.city}, ${location.country}`,
-            time: new Date().toLocaleString(),
-            trustScore: trustScore
-          });
+          const alert = alertService.newDeviceAlert(user, deviceInfo, location, trustScore);
+          alertService.sendToUser(userId, alert);
         }
         await userRepository.addKnownDevice(userId, {
           fingerprint: fingerprint.fingerprint,
@@ -129,7 +124,8 @@ class SessionService {
         visitCount: (knownDevice?.visitCount || 0) + 1,
         tokenVersion: tokenVersion,  // ← Add token version
       });
-
+      
+      this.scheduleExpiryAlert(session.sessionId, userId, expiresAt);
       console.log(`Session created: ${sessionId} (New device: ${isNewDevice}, Version: ${tokenVersion})`);
 
       return {
@@ -205,78 +201,202 @@ class SessionService {
     }
   }
   
-  async refreshTokens(refreshToken) {
-    try {
-       // 1. Verify signature first
-      const decoded = tokenUtils.verifyRefreshToken(refreshToken);
-        
-      // 2. Look up session by sessionId from the token payload (not by RT value)
-      //    This finds the session even if the RT was already rotated out
-      const session = await sessionRepository.findById(decoded.sessionId);
-        
-      if (!session || !session.isActive || session.expiresAt < new Date()) {
-        throw new Error('Session not found or expired');
-      }
-    
-      // 3. NOW check for reuse — comparing incoming RT vs what's stored
-      const isReused = await sessionRepository.isRefreshTokenReused(
-        session.sessionId,
-        refreshToken
-      );
+   /**
+   * Schedule expiry alert 5 minutes before session ends
+   */
+  scheduleExpiryAlert(sessionId, userId, expiresAt) {
+    const now = Date.now();
+    const expiryTime = new Date(expiresAt).getTime();
+    const timeUntilExpiry = expiryTime - now;
+    const alertTime = timeUntilExpiry - (5 * 60 * 1000); // 5 minutes before
 
-      if (isReused) {
-        // 🚨 SECURITY ALERT: Token reuse detected!
-        console.log(`🚨 TOKEN REUSE DETECTED! Session: ${session.sessionId}, User: ${session.userId}`);
-        console.log(`⚠️ Possible token theft - revoking ALL sessions for this user!`);
-
-        // Revoke ALL sessions for this user
-        await sessionRepository.revokeAllUserSessions(
-          session.userId,
-          'Token reuse detected - possible theft'
-        );
-
-        // Send security alert (if you have WebSocket setup)
-        if (socketServer && socketServer.io) {
-          socketServer.io.to(`user:${session.userId}`).emit('security-alert', {
-            type: 'TOKEN_THEFT_DETECTED',
-            message: '⚠️ CRITICAL: Your account may be compromised! All sessions have been terminated. Please login again immediately.',
-            severity: 'HIGH',
-            timestamp: new Date().toISOString(),
-            action: 'force_relogin'
-          });
+    if (alertTime > 0) {
+      setTimeout(async () => {
+        const session = await this.getSessionById(sessionId, userId);
+        if (session && session.isActive) {
+          const minutesLeft = Math.round((expiryTime - Date.now()) / 60000);
+          if (minutesLeft > 0 && minutesLeft <= 5) {
+            const alert = alertService.sessionExpiringAlert(session, minutesLeft);
+            alertService.sendToUser(userId, alert);
+          }
         }
-
-        throw new Error('Security alert: Token reuse detected. Please login again.');
-      }
-
-      // 5. Generate NEW tokens (rotate!)
-      const { accessToken, refreshToken: newRefreshToken } = 
-        tokenUtils.generateTokens(decoded.userId, session.sessionId);
-
-      // 6. Update session with new tokens (old refresh token becomes invalid)
-      await sessionRepository.updateTokens(
-        session.sessionId,
-        accessToken,
-        newRefreshToken
-      );
-
-      // 7. Update last activity
-      await sessionRepository.updateActivity(session.sessionId);
-
-      console.log(`✅ Tokens rotated successfully for session: ${session.sessionId}`);
-
-      return {
-        accessToken,
-        refreshToken: newRefreshToken,
-        expiresAt: session.expiresAt,
-        rotated: true,
-        version: (session.tokenVersion || 0) + 1
-      };
-
-    } catch (error) {
-      console.error('Error refreshing tokens:', error);
-      throw error;
+      }, alertTime);
     }
+  }
+
+    async refreshTokens(refreshToken) {
+      try {
+          console.log('🔄 Starting refresh token rotation process...');
+          
+          // 1. Verify refresh token signature
+          let decoded;
+          try {
+              decoded = tokenUtils.verifyRefreshToken(refreshToken);
+              console.log(`✅ Refresh token signature verified for user: ${decoded.userId}`);
+          } catch (error) {
+              console.error('❌ Invalid refresh token signature:', error.message);
+              throw new Error('Invalid refresh token');
+          }
+          
+          // 2. Find session by refresh token
+          const session = await sessionRepository.findByRefreshToken(refreshToken);
+          
+          if (!session) {
+              console.log('❌ Session not found with this refresh token');
+              throw new Error('Invalid refresh token - session not found');
+          }
+          
+          console.log(`📋 Found session: ${session.sessionId}, User: ${session.userId}`);
+          
+          // 3. Validate session state
+          if (!session.isActive) {
+              console.log(`❌ Session ${session.sessionId} is inactive`);
+              throw new Error('Session is no longer active');
+          }
+          
+          if (session.expiresAt < new Date()) {
+              console.log(`❌ Session ${session.sessionId} expired at ${session.expiresAt}`);
+              throw new Error('Session expired');
+          }
+          
+          // 4. Security: Verify session belongs to the user from token
+          if (session.userId.toString() !== decoded.userId.toString()) {
+              console.error(`🚨 Session user mismatch! Token: ${decoded.userId}, Session: ${session.userId}`);
+              throw new Error('Session user mismatch - possible token manipulation');
+          }
+          
+          // 5. Check for token reuse (stolen token detection)
+          const isReused = await sessionRepository.isRefreshTokenReused(
+              session.sessionId,
+              refreshToken
+          );
+          
+          if (isReused) {
+              // 🚨 CRITICAL SECURITY ALERT: Token reuse detected!
+              console.log(`🚨🚨🚨 TOKEN REUSE DETECTED! 🚨🚨🚨`);
+              console.log(`   Session ID: ${session.sessionId}`);
+              console.log(`   User ID: ${session.userId}`);
+              console.log(`   Username: ${session.username || 'unknown'}`);
+              console.log(`   Device: ${session.deviceInfo?.browser || 'unknown'} on ${session.deviceInfo?.os || 'unknown'}`);
+              console.log(`   Location: ${session.location?.city || 'unknown'}, ${session.location?.country || 'unknown'}`);
+              console.log(`   IP: ${session.ipAddress || 'unknown'}`);
+              console.log(`⚠️ Possible token theft - revoking ALL sessions for this user!`);
+              
+              // Send critical security alert
+              try {
+                  const alert = alertService.tokenTheftAlert(session.userId, session);
+                  alertService.sendToUser(session.userId, alert);
+                  console.log(`🔔 Security alert sent to user ${session.userId}`);
+              } catch (alertError) {
+                  console.error('Failed to send security alert:', alertError);
+              }
+              
+              // Revoke ALL sessions for this user (immediate security response)
+              const revokedCount = await sessionRepository.revokeAllUserSessions(
+                  session.userId,
+                  'Token reuse detected - possible theft'
+              );
+              console.log(`🔒 Revoked ${revokedCount} sessions for user ${session.userId}`);
+              
+              // Notify via WebSocket if available
+              if (socketServer && socketServer.io) {
+                  try {
+                      socketServer.io.to(`user:${session.userId}`).emit('security-alert', {
+                          type: 'TOKEN_THEFT_DETECTED',
+                          severity: 'CRITICAL',
+                          title: '🚨 CRITICAL SECURITY ALERT',
+                          message: '⚠️ Your account may be compromised! All sessions have been terminated for your security.',
+                          details: {
+                              device: session.deviceInfo ? 
+                                  `${session.deviceInfo.browser} on ${session.deviceInfo.os}` : 
+                                  'Unknown device',
+                              location: session.location ? 
+                                  `${session.location.city}, ${session.location.country}` : 
+                                  'Unknown location',
+                              timestamp: new Date().toISOString(),
+                              action: 'All sessions terminated'
+                          },
+                          actions: [
+                              { id: 'reset_password', label: '🔐 Reset Password Now', action: 'reset_password', severity: 'danger' },
+                              { id: 'acknowledge', label: '✅ I understand', action: 'acknowledge' }
+                          ],
+                          timestamp: new Date().toISOString()
+                      });
+                      console.log(`📡 WebSocket security alert sent to user ${session.userId}`);
+                  } catch (wsError) {
+                      console.error('Failed to send WebSocket alert:', wsError);
+                  }
+              }
+              
+              throw new Error('Security alert: Token reuse detected. Please login again.');
+          }
+          
+          // 6. Generate NEW tokens (rotation)
+          const newTokenVersion = (session.tokenVersion || 0) + 1;
+          console.log(`🔄 Generating new tokens (version ${newTokenVersion})...`);
+          
+          const { accessToken, refreshToken: newRefreshToken } = 
+              tokenUtils.generateTokens(decoded.userId, session.sessionId, newTokenVersion);
+          
+          // 7. Update session with new tokens (old refresh token becomes invalid)
+          const updateSuccess = await sessionRepository.updateTokens(
+              session.sessionId,
+              accessToken,
+              newRefreshToken
+          );
+          
+          if (!updateSuccess) {
+              console.error(`❌ Failed to update tokens for session ${session.sessionId}`);
+              throw new Error('Failed to rotate tokens');
+          }
+          
+          // 8. Update last activity
+          await sessionRepository.updateActivity(session.sessionId);
+          
+          // 9. Log successful rotation
+          console.log(`✅ Tokens rotated successfully for session: ${session.sessionId}`);
+          console.log(`   New token version: ${newTokenVersion}`);
+          console.log(`   New refresh token created: ${newRefreshToken.substring(0, 20)}...`);
+          
+          // 10. Optional: Clean up old sessions if needed
+          if (session.visitCount && session.visitCount > 10) {
+              // Clean up old inactive sessions for this user
+              setImmediate(async () => {
+                  try {
+                      const cleaned = await sessionRepository.deleteOldInactiveSessions(30);
+                      if (cleaned > 0) {
+                          console.log(`🧹 Cleaned up ${cleaned} old inactive sessions for user ${session.userId}`);
+                      }
+                  } catch (cleanupError) {
+                      console.error('Cleanup error:', cleanupError);
+                  }
+              });
+          }
+          
+          return {
+              success: true,
+              accessToken,
+              refreshToken: newRefreshToken,
+              expiresAt: session.expiresAt,
+              rotated: true,
+              version: newTokenVersion,
+              sessionId: session.sessionId
+          };
+          
+      } catch (error) {
+          console.error('❌ Error in refreshTokens:', error);
+          
+          // Categorize and re-throw appropriate error
+          if (error.message.includes('Security alert') || error.message.includes('token reuse')) {
+              throw error; // Already formatted
+          } else if (error.message.includes('expired')) {
+              throw new Error('Session expired. Please login again.');
+          } else if (error.message.includes('not found')) {
+              throw new Error('Session not found. Please login again.');
+          } else {
+              throw new Error('Failed to refresh token: ' + error.message);
+          }
+      }
   }
 
   // Add method to track token versions (optional but good)
@@ -445,7 +565,14 @@ class SessionService {
       if (session.userId.toString() !== userId.toString()) {
         throw new Error('Unauthorized');
       }
+      
+      const user = await userRepository.findById(userId);
 
+      if (session.isActive) {
+        const alert = alertService.sessionTerminatedAlert(session, user.username, 'Manual termination');
+        alertService.sendToSession(sessionId, alert);
+      }
+      
       return await sessionRepository.deactivate(sessionId);
     } catch (error) {
       console.error('Error terminating session:', error);

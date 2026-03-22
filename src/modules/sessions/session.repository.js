@@ -345,10 +345,10 @@ class SessionRepository
 
       if (!session) return false;
 
-      if (session.refreshToken !== incomingRefreshToken) {
-        return true;  // ← theft detected
+      if (session.refreshToken !== currentRefreshToken) {
+        console.log(`🚨 Token reuse detected! Stored: ${session.refreshToken.substring(0, 20)}..., Provided: ${currentRefreshToken.substring(0, 20)}...`);
+        return true;
       }
-
       return false;
     } catch (error) {
       console.error('Error checking token reuse:', error);
@@ -396,7 +396,7 @@ class SessionRepository
   async isConnected()
   {
     try {
-      await this.ensureConnection();
+      //await this.ensureConnection();
       await this.collection().stats();
       return true;
     } catch (error) {

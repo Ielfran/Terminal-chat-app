@@ -3,6 +3,10 @@ const UserSchema = {
   password: { type: 'string', required: true},
   createdAt: { type: 'date', default: new Date()},
 
+  publicKey: { type: 'string' },
+  keyFingerprint: { type: 'string' },
+  keyUpdatedAt: { type: 'date' },
+
   knownDevices : [{
       fingerprint: { type: 'string', required: true },
     firstSeen: { type: 'date', default: new Date() },
