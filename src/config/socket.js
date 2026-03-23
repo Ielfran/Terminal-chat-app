@@ -509,6 +509,28 @@ class SocketServer {
       this.connectedUsers.delete(socket.userId);
       this.broadcastOnlineUsers();
     });
+
+    // In socket.js - add file share event handler
+    socket.on('share-file', async (data) => {
+      try {
+        const { chatId, chatType, fileId, shareCode, fileName, fileSize } = data;
+        
+        // Broadcast file share notification to room
+        this.io.to(`${chatType}:${chatId}`).emit('file-shared', {
+          from: socket.userId,
+          fromUsername: socket.username,
+          fileId,
+          shareCode,
+          fileName,
+          fileSize,
+          chatId,
+          chatType,
+          timestamp: new Date()
+        });
+      } catch (err) {
+        socket.emit('error', { message: 'Failed to share file: ' + err.message });
+      }
+    });
   }
 
   // ── Helpers ─────────────────────────────────────────────────────────────────

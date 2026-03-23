@@ -8,6 +8,7 @@ import alertController from './modules/alerts/alert.controller.js';
 import encryptionController from './modules/encryption/encryption.controller.js';
 import userRepository from './modules/user/user.repository.js';
 import messageRepository from './modules/message/message.repository.js';
+import fileController from './modules/files/file.controller.js';
 
 const app = express();
 
@@ -54,6 +55,15 @@ app.post('/encryption/encrypt',           requireAuth, encryptionController.encr
 app.post('/encryption/decrypt',           requireAuth, encryptionController.decrypt);
 app.get('/encryption/fingerprint',        requireAuth, encryptionController.getFingerprint);
 app.post('/encryption/verify',            requireAuth, encryptionController.verify);
+
+// File Sharing Routes
+app.post('/files/upload', requireAuth, fileController.uploadFile);
+app.get('/files/download/:shareCode', requireAuth, fileController.downloadFile);
+app.get('/files/info/:shareCode', requireAuth, fileController.getFileInfo);
+app.get('/files/preview/:fileId', requireAuth, fileController.getFilePreview);
+app.get('/files/chat/:chatId/:chatType', requireAuth, fileController.getChatFiles);
+app.get('/files/user', requireAuth, fileController.getUserFiles);
+app.delete('/files/:fileId', requireAuth, fileController.deleteFile);
 
 // Public key lookup — needed by client before encrypting each message
 app.get('/encryption/public-key/:userId', requireAuth, async (req, res) => {

@@ -793,6 +793,162 @@ const enterChat = () => {
   rl.prompt();
 };
 
+const shareFile = async (filePath) => {
+  if (!accessToken) {
+    console.log('❌ You need to login first');
+    return;
+  }
+  
+  const fs = await import('fs');
+  const path = await import('path');
+  
+  // Check if file exists
+  if (!fs.existsSync(filePath)) {
+    console.log(`❌ File not found: ${filePath}`);
+    return;
+  }
+  
+  const fileName = path.basename(filePath);
+  const fileStats = fs.statSync(filePath);
+  const fileSize = fileStats.size;
+  
+  console.log(`📁 Reading file: ${fileName} (${formatFileSize(fileSize)})`);
+  
+  // Read file
+  const fileBuffer = fs.readFileSync(filePath);
+  
+  // Create form data
+  const formData = new FormData();
+  formData.append('file', new Blob([fileBuffer]), fileName);
+  formData.append('chatId', currentChat.id);
+  formData.append('chatType', currentChat.type);
+  
+  console.log('🔄 Uploading to server...');
+  
+  try {
+    const response = await axios.post(`${BASE_URL}/files/upload`, formData, {
+      headers: {
+        'Authorization': `Bearer ${accessToken}`,
+        'Content-Type': 'multipart/form-data'
+      }
+    });
+    
+    const { shareCode, fileName: savedName, fileSize: savedSize } = response.data.data;
+    
+    console.log(`✅ File uploaded successfully!`);
+    console.log(`📎 Share code: ${shareCode}`);
+    console.log(`💬 Share with others: /download ${shareCode}`);
+    
+    // Send WebSocket notification
+    if (socket && socket.connected) {
+      socket.emit('share-file', {
+        chatId: currentChat.id,
+        chatType: currentChat.type,
+        fileId: response.data.data.fileId,
+        shareCode: shareCode,
+        fileName: savedName,
+        fileSize: savedSize
+      });
+    }
+    
+  } catch (err) {
+    console.log('❌ Upload failed:', err.response?.data?.error || err.message);
+  }
+};
+
+const downloadFile = async (shareCode) => {
+  if (!accessToken) {
+    console.log('❌ You need to login first');
+    return;
+  }
+  
+  console.log(`🔍 Fetching file info...`);
+  
+  try {
+    // Get file info first
+    const infoRes = await axios.get(`${BASE_URL}/files/info/${shareCode}`, {
+      headers: { Authorization: `Bearer ${accessToken}` }
+    });
+    
+    const file = infoRes.data.data;
+    console.log(`📥 Downloading "${file.fileName}" (${file.fileSize})...`);
+    
+    // Download file
+    const response = await axios.get(`${BASE_URL}/files/download/${shareCode}`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      responseType: 'arraybuffer'
+    });
+    
+    // Save to disk
+    const fs = await import('fs');
+    const path = await import('path');
+    
+    const downloadsDir = path.join(process.cwd(), 'downloads');
+    if (!fs.existsSync(downloadsDir)) {
+      fs.mkdirSync(downloadsDir);
+    }
+    
+    const filePath = path.join(downloadsDir, file.fileName);
+    fs.writeFileSync(filePath, Buffer.from(response.data));
+    
+    console.log(`✅ Download complete!`);
+    console.log(`📁 Saved to: ${filePath}`);
+    
+  } catch (err) {
+    console.log('❌ Download failed:', err.response?.data?.error || err.message);
+  }
+};
+
+const listFiles = async () => {
+  if (!accessToken) {
+    console.log('❌ You need to login first');
+    return;
+  }
+  
+  try {
+    const response = await axios.get(`${BASE_URL}/files/chat/${currentChat.id}/${currentChat.type}`, {
+      headers: { Authorization: `Bearer ${accessToken}` }
+    });
+    
+    const files = response.data.data;
+    
+    if (files.length === 0) {
+      console.log('📁 No files shared in this chat');
+      return;
+    }
+    
+    console.log('\n' + '━'.repeat(60));
+    console.log('📁 SHARED FILES IN THIS CHAT');
+    console.log('━'.repeat(60));
+    
+    files.forEach((file, index) => {
+      console.log(`\n${index + 1}. ${file.icon} ${file.fileName}`);
+      console.log(`   Size: ${file.fileSize} | Downloads: ${file.downloadCount}`);
+      console.log(`   Shared by: ${file.uploadedBy} on ${new Date(file.uploadedAt).toLocaleString()}`);
+      console.log(`   Code: ${file.shareCode}`);
+    });
+    
+    console.log('\n' + '━'.repeat(60));
+    console.log('Commands:');
+    console.log('  /download <code>  - Download a file');
+    console.log('  /share <path>     - Share a file');
+    console.log('━'.repeat(60) + '\n');
+    
+  } catch (err) {
+    console.log('❌ Failed to list files:', err.response?.data?.error || err.message);
+  }
+};
+
+const formatFileSize = (bytes) => {
+  if (bytes === 0) return '0 Bytes';
+  const k = 1024;
+  const sizes = ['Bytes', 'KB', 'MB', 'GB'];
+  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+};
+
+
+
 // ── WebSocket ─────────────────────────────────────────────────────────────────
 
 const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) => {
@@ -993,6 +1149,12 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     }
   });
 
+  socket.on('file-shared', (data) => {
+    if (inChat && data.from !== currentUser.id) {
+      printMessage(`📎 ${data.fromUsername} shared "${data.fileName}" (${data.fileSize})`);
+      printMessage(`   Download with: /download ${data.shareCode}`);
+    }
+  });
   socket.on('disconnect', () => {
     console.log('\n❌ Disconnected from server');
     if (inChat) { inChat = false; showAuthenticatedMenu(); } else menu();
@@ -1148,6 +1310,12 @@ const handleCommand = async (command) => {
       console.log('  /search --type room|group - Search by chat type');
       console.log('  /search --limit N         - Max results');
       console.log('  /search --help            - Full search usage');
+      
+      console.log('\n🔐 File sharing and download:');
+      console.log('  /share                    - Shares files');
+      console.log('  /download                 - Download files');
+      console.log('  /files                    - list all the files');
+      
       console.log('\n🔐 SESSION:');
       console.log('  /devices                  - Active sessions');
       console.log('  /devices details <id>     - Session details');
@@ -1313,6 +1481,26 @@ const handleCommand = async (command) => {
 
     case '/quit':
       console.log('👋 Goodbye!'); cleanup(); process.exit(0); break;
+
+    case '/share':
+      if (parts.length < 2) {
+        console.log('❌ Usage: /share <filepath>');
+      } else {
+        await shareFile(parts[1]);
+      }
+      break;
+    
+    case '/download':
+      if (parts.length < 2) {
+        console.log('❌ Usage: /download <shareCode>');
+      } else {
+        await downloadFile(parts[1]);
+      }
+      break;
+    
+    case '/files':
+      await listFiles();
+      break;
 
     default:
       console.log('❌ Unknown command. Type /help for available commands.');

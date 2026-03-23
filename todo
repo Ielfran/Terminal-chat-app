@@ -353,16 +353,16 @@ GET /health
 
 ## 📋 **Priority Matrix for Next Phase**
 
-| Priority | Feature | Effort | Impact | User Value |
-|----------|---------|--------|--------|------------|
-| **P0** | Message search | Medium | High | Very High |
-| **P0** | File sharing | Medium | High | High |
-| **P1** | 2FA | Medium | Very High | High |
-| **P1** | Markdown support | Low | Medium | High |
-| **P2** | Group chat management | Medium | High | High |
-| **P2** | End-to-end encryption | High | Very High | Medium |
-| **P3** | AI chat bot | High | Medium | High |
-| **P3** | Voice calls | High | High | Medium |
+| Priority  | Feature               | Effort    | Impact    | User Value|
+|---------- |-----------------------|-----------|-----------|-----------|
+| **P0**Done| Message search        | Medium    | High      | Very High |
+| **P0**Pend| File sharing          | Medium    | High      | High      |
+| **P1**    | 2FA | Medium          | Very High | High      |
+| **P1**    | Markdown support      | Low       | Medium    | High      |
+| **P2**    | Group chat management | Medium    | High      | High      |
+| **P2**Done| End-to-end encryption | High      | Very High | Medium    |
+| **P3**    | AI chat bot           | High      | Medium    | High      |
+| **P3**    | Voice calls           | High      | High      | Medium    |
 
 
 
