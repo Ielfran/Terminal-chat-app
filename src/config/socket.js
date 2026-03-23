@@ -125,6 +125,19 @@ class SocketServer {
           chatType,
           message: `You joined ${chatType} chat: ${chatId}`
         });
+
+        // Proactively tell the joining socket who else is already in the room.
+        // This is more reliable than the client sending a separate get-chat-users
+        // request (which races against the async join-chat processing and often
+        // returns an empty list before activeRooms is updated).
+        const usersInRoom = this.activeRooms.get(roomName) || new Set();
+        const userList = Array.from(usersInRoom)
+          .map(uid => ({
+            id:       uid,
+            username: this.connectedUsers.get(uid)?.username
+          }))
+          .filter(u => u.username);
+        socket.emit('chat-users', userList);
       } catch (err) {
         socket.emit('error', { message: 'Failed to join chat: ' + err.message });
       }
@@ -200,18 +213,30 @@ class SocketServer {
             isEncrypted: true
           });
 
-          // Send the recipient's bundle to everyone in the room EXCEPT the sender.
-          // If we sent the bundle back to the sender, they would try to decrypt it
-          // with their private key and fail (it was encrypted for the recipient).
-          socket.to(roomName).emit('new-message', {
-            from:         socket.userId,
-            fromUsername: socket.username,
-            content:      savedMessage.encryptedContent,
-            isEncrypted:  true,
-            chatType,
-            chatId,
-            createdAt:    savedMessage.createdAt
-          });
+          // For personal chats, deliver exclusively via user:<recipientId>.
+          // Every socket joins user:<userId> on connect and never leaves it,
+          // so this reaches the recipient whether they are in the chat room
+          // or browsing the menu — with no duplicates.
+          // (Sending to both the room AND the user room caused each message
+          //  to appear twice when the recipient was inside the chat.)
+          // Parse the sorted-pair chatId to find the recipient's userId.
+          // socket.userId may be a MongoDB ObjectId object, not a plain string,
+          // so convert it before comparing — otherwise !== always returns true
+          // and .find() returns the first element regardless of value.
+          const myId        = socket.userId.toString();
+          const userIds     = chatId.split('_');
+          const recipientId = userIds.find(id => id !== myId);
+          if (recipientId) {
+            socket.to(`user:${recipientId}`).emit('new-message', {
+              from:         socket.userId,
+              fromUsername: socket.username,
+              content:      savedMessage.encryptedContent,
+              isEncrypted:  true,
+              chatType,
+              chatId,
+              createdAt:    savedMessage.createdAt
+            });
+          }
 
           // Delivery confirmation to the sender.
           // The sender already displayed their message locally in plaintext,

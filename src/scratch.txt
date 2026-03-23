@@ -1,12 +1,14 @@
+// app.js - CORRECTED ORDER
+
 import express from 'express';
 import * as authController from './modules/auth/auth.controller.js';
 import * as sessionController from './modules/sessions/session.controller.js';
 import rateLimiter from './middleware/rate-limiter.js';
 import { requireAuth } from './middleware/auth.middleware.js';
-import alertController  from './modules/alerts/alert.controller.js';
+import alertController from './modules/alerts/alert.controller.js';
 import encryptionController from './modules/encryption/encryption.controller.js';
-// FIX: was missing — needed by /encryption/public-key/:userId and /users
 import userRepository from './modules/user/user.repository.js';
+import messageRepository from './modules/message/message.repository.js';
 
 const app = express();
 
@@ -14,8 +16,8 @@ app.use(express.json());
 
 // Request logging
 app.use((req, res, next) => {
-    console.log(`${new Date().toISOString()} - ${req.method} ${req.path}`);
-    next();
+  console.log(`${new Date().toISOString()} - ${req.method} ${req.path}`);
+  next();
 });
 
 // ── Public Auth Routes ────────────────────────────────────────────────────────
@@ -29,73 +31,146 @@ app.post('/logout-all', requireAuth, authController.logoutAll);
 app.post('/verify',     requireAuth, authController.verify);
 
 // ── Session Management Routes ─────────────────────────────────────────────────
-app.get('/sessions',                requireAuth, authController.getSessions);
-app.get('/sessions/current',        requireAuth, authController.getCurrentSession);
-app.delete('/sessions/:sessionId',  requireAuth, authController.terminateSession);
-app.post('/sessions/:sessionId/trust', requireAuth, sessionController.trustDevice);
-
-app.post('/sessions/cleanup',     requireAuth, sessionController.cleanupOldSessions);
-app.post('/sessions/cleanup-all', requireAuth, sessionController.cleanupAllSessions);
-
-app.post('/sessions/:sessionId/force-logout',         requireAuth, sessionController.forceLogoutSession);
-app.post('/admin/users/:userId/force-logout-all',     requireAuth, sessionController.forceLogoutAllUserSessions);
-
-// Duplicate convenience routes
-app.post('/sessions/logout-all', requireAuth, authController.logoutAll);
+app.get('/sessions',                          requireAuth, authController.getSessions);
+app.get('/sessions/current',                  requireAuth, authController.getCurrentSession);
+app.delete('/sessions/:sessionId',            requireAuth, authController.terminateSession);
+app.post('/sessions/:sessionId/trust',        requireAuth, sessionController.trustDevice);
+app.post('/sessions/cleanup',                 requireAuth, sessionController.cleanupOldSessions);
+app.post('/sessions/cleanup-all',             requireAuth, sessionController.cleanupAllSessions);
+app.post('/sessions/:sessionId/force-logout', requireAuth, sessionController.forceLogoutSession);
+app.post('/admin/users/:userId/force-logout-all', requireAuth, sessionController.forceLogoutAllUserSessions);
+app.post('/sessions/logout-all',              requireAuth, authController.logoutAll);
 
 // ── Alert Routes ──────────────────────────────────────────────────────────────
-app.get('/alerts/history',                  requireAuth, alertController.getAlertHistory);
-app.get('/alerts/unread',                   requireAuth, alertController.getUnreadAlerts);
-app.get('/alerts/stats',                    requireAuth, alertController.getAlertStats);
-app.delete('/alerts',                       requireAuth, alertController.clearAlerts);
-app.post('/alerts/:alertId/read',           requireAuth, alertController.markAlertAsRead);
-app.post('/alerts/:alertId/respond',        requireAuth, alertController.respondToAlert);
-app.post('/alerts/type/:alertType/respond', requireAuth, alertController.respondToAlertByType);
+app.get('/alerts/history',                    requireAuth, alertController.getAlertHistory);
+app.get('/alerts/unread',                     requireAuth, alertController.getUnreadAlerts);
+app.get('/alerts/stats',                      requireAuth, alertController.getAlertStats);
+app.delete('/alerts',                         requireAuth, alertController.clearAlerts);
+app.post('/alerts/:alertId/read',             requireAuth, alertController.markAlertAsRead);
+app.post('/alerts/:alertId/respond',          requireAuth, alertController.respondToAlert);
+app.post('/alerts/type/:alertType/respond',   requireAuth, alertController.respondToAlertByType);
 
 // ── Encryption Routes ─────────────────────────────────────────────────────────
-app.post('/encryption/init',    requireAuth, encryptionController.initEncryption);
-app.post('/encryption/encrypt', requireAuth, encryptionController.encrypt);
-app.post('/encryption/decrypt', requireAuth, encryptionController.decrypt);
-app.get('/encryption/fingerprint', requireAuth, encryptionController.getFingerprint);
-app.post('/encryption/verify',  requireAuth, encryptionController.verify);
+app.post('/encryption/init',               requireAuth, encryptionController.initEncryption);
+app.post('/encryption/encrypt',            requireAuth, encryptionController.encrypt);
+app.post('/encryption/decrypt',            requireAuth, encryptionController.decrypt);
+app.get('/encryption/fingerprint',         requireAuth, encryptionController.getFingerprint);
+app.post('/encryption/verify',             requireAuth, encryptionController.verify);
 
-// FIX: userRepository is now imported — this route will no longer crash
-app.get('/encryption/public-key/:userId', requireAuth, async (req, res) => {
-    try {
-        const publicKey = await userRepository.getPublicKey(req.params.userId);
-        if (!publicKey) {
-            return res.status(404).json({ error: 'User has no public key' });
-        }
-        res.json({ success: true, publicKey });
-    } catch (error) {
-        res.status(500).json({ error: error.message });
-    }
+// Public key lookup — needed by client before encrypting each message
+app.get('/encryption/public-key/:userId',  requireAuth, async (req, res) => {
+  try {
+    const publicKey = await userRepository.getPublicKey(req.params.userId);
+    if (!publicKey) return res.status(404).json({ error: 'User has no public key' });
+    res.json({ success: true, publicKey });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
 });
 
-// ── User listing (needed by client to populate personal chat list) ────────────
+// ── User listing — populates personal chat list in the client ─────────────────
 app.get('/users', requireAuth, async (req, res) => {
-    try {
-        const users = await userRepository.getAllUsers();
-        // getAllUsers already strips passwords via projection
-        res.json({ success: true, users });
-    } catch (error) {
-        res.status(500).json({ error: error.message });
+  try {
+    const users = await userRepository.getAllUsers();
+    res.json({ success: true, users });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// ── Search Routes ─────────────────────────────────────────────────────────────
+// IMPORTANT: These must be BEFORE the 404 handler
+
+/**
+ * GET /search
+ * Full-text search across messages
+ */
+app.get('/search', requireAuth, async (req, res) => {
+  try {
+    const { q, chatId, chatType, sender, from, to, limit: rawLimit } = req.query;
+    const limit = Math.min(parseInt(rawLimit) || 20, 50);
+
+    // Must provide at least one search criterion
+    if (!q && !sender && !from && !to) {
+      return res.status(400).json({
+        error: 'Provide at least one search parameter: q, sender, from, or to'
+      });
     }
+
+    const results = await messageRepository.searchMessages(q || '', {
+      chatId,
+      chatType,
+      sender,
+      from,
+      to,
+      limit
+    });
+
+    const formatted = results.map(msg => ({
+      id: msg._id.toString(),
+      content: msg.content,
+      sender: msg.senderName,
+      chatId: msg.chatId,
+      chatType: msg.chatType,
+      createdAt: msg.createdAt,
+      date: new Date(msg.createdAt).toLocaleDateString('en-US', {
+        month: 'short', day: 'numeric', year: 'numeric'
+      }),
+      time: new Date(msg.createdAt).toLocaleTimeString('en-US', {
+        hour: '2-digit', minute: '2-digit'
+      })
+    }));
+
+    res.json({
+      success: true,
+      query: q || null,
+      total: formatted.length,
+      results: formatted
+    });
+  } catch (err) {
+    console.error('Search error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/**
+ * GET /search/suggestions
+ * Returns autocomplete suggestions for partial search query
+ */
+app.get('/search/suggestions', requireAuth, async (req, res) => {
+  try {
+    const { q, chatId, limit } = req.query;
+
+    if (!q || q.trim().length < 2) {
+      return res.json({ success: true, suggestions: [] });
+    }
+
+    const suggestions = await messageRepository.getSearchSuggestions(
+      q.trim(),
+      chatId || null,
+      Math.min(parseInt(limit) || 5, 10)
+    );
+
+    res.json({ success: true, suggestions });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // ── Health ────────────────────────────────────────────────────────────────────
 app.get('/health', (req, res) => {
-    res.json({ status: 'ok', timestamp: new Date(), uptime: process.uptime() });
+  res.json({ status: 'ok', timestamp: new Date(), uptime: process.uptime() });
 });
 
-// ── 404 / Error handlers ──────────────────────────────────────────────────────
+// ── 404 handler — MUST BE LAST ────────────────────────────────────────────────
 app.use((req, res) => {
-    res.status(404).json({ error: 'Route not found' });
+  res.status(404).json({ error: 'Route not found' });
 });
 
+// ── Error handler ─────────────────────────────────────────────────────────────
 app.use((err, req, res, next) => {
-    console.error('Server error:', err);
-    res.status(500).json({ error: 'Internal server error' });
+  console.error('Server error:', err);
+  res.status(500).json({ error: 'Internal server error' });
 });
 
 export default app;const WebSocket = require('ws');
@@ -486,14 +561,12 @@ export default new ChatDatabase();import axios from 'axios';
 import readline from 'readline';
 import { io } from 'socket.io-client';
 
-const rl = readline.createInterface({
-  input: process.stdin,
-  output: process.stdout,
-  terminal: true
-});
+const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
 
 const BASE_URL = 'http://localhost:3000';
 axios.defaults.headers.common['User-Agent'] = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+
+// ── State ─────────────────────────────────────────────────────────────────────
 
 let token        = null;
 let accessToken  = null;
@@ -502,13 +575,19 @@ let sessionId    = null;
 let currentUser  = null;
 let socket       = null;
 let currentRoom  = 'general';
-let currentChat  = { id: 'general', type: 'room' };
+let currentChat  = { id: 'general', type: 'room', recipientId: null };
 let inChat       = false;
 let refreshInterval = null;
 
+// recipientOnline — true when the other person is connected to the server.
+// Driven by the global online-users broadcast, NOT room occupancy.
+let recipientOnline = false;
+let onlineUserIds   = new Set();
+
+// Encryption state
 let userPrivateKey = null;
 let userPublicKey  = null;
-let userPassword   = null;   // kept in memory to unlock server-side private key for decrypt
+let userPassword   = null;
 
 let availablePersonalChats = [];
 
@@ -518,12 +597,18 @@ const availableGroups = [
   { id: 'group3', name: 'Gaming',    code: 'GAME789' }
 ];
 
-// ─── Helpers ──────────────────────────────────────────────────────────────────
+// ── Display helpers ───────────────────────────────────────────────────────────
 
 const colors = {
-  reset: '\x1b[0m', bright: '\x1b[1m', dim: '\x1b[2m',
-  green: '\x1b[32m', yellow: '\x1b[33m', blue: '\x1b[34m',
-  magenta: '\x1b[35m', cyan: '\x1b[36m', red: '\x1b[31m'
+  reset:   '\x1b[0m',
+  bright:  '\x1b[1m',
+  dim:     '\x1b[2m',
+  green:   '\x1b[32m',
+  yellow:  '\x1b[33m',
+  blue:    '\x1b[34m',
+  magenta: '\x1b[35m',
+  cyan:    '\x1b[36m',
+  red:     '\x1b[31m'
 };
 
 const getAlertIcon = (type) => ({
@@ -535,8 +620,18 @@ const getAlertIcon = (type) => ({
   SUSPICIOUS_ACTIVITY:  '⚠️'
 }[type] || '🔔');
 
-const getSeverityColor = (s) =>
-  ({ CRITICAL: colors.red, HIGH: colors.magenta, MEDIUM: colors.cyan, LOW: colors.green }[s] || colors.yellow);
+const getSeverityColor = (s) => ({
+  CRITICAL: colors.red,
+  HIGH:     colors.magenta,
+  MEDIUM:   colors.cyan,
+  LOW:      colors.green
+}[s] || colors.yellow);
+
+/**
+ * Sorted-pair canonical room ID — ensures opop↔rame and rame↔opop always
+ * compute the same string, giving each pair its own private room.
+ */
+const personalChatId = (a, b) => [a, b].sort().join('_');
 
 const checkServerHealth = async () => {
   try { return (await axios.get(`${BASE_URL}/health`)).data.status === 'ok'; }
@@ -544,18 +639,18 @@ const checkServerHealth = async () => {
 };
 
 const printMessage = (msg) => {
-  const currentInput = rl.line;
+  const cur = rl.line;
   readline.cursorTo(process.stdout, 0);
   readline.clearLine(process.stdout, 0);
   console.log(msg);
   if (currentUser && inChat) {
     rl.setPrompt(`${currentUser.username}@${currentRoom}${currentChat.type === 'personal' ? ' 🔒' : ''}> `);
     rl.prompt();
-    if (currentInput) rl.write(currentInput);
+    if (cur) rl.write(cur);
   }
 };
 
-// ─── Encryption ───────────────────────────────────────────────────────────────
+// ── Encryption ────────────────────────────────────────────────────────────────
 
 const initEncryption = async (password) => {
   try {
@@ -585,20 +680,13 @@ const encryptMessage = async (message, recipientId) => {
   }
 };
 
-/**
- * Ask the server to decrypt a bundle using the current user's private key.
- * Only call this for messages sent TO us (not our own outgoing messages).
- */
 const decryptMessage = async (encryptedBundle) => {
   try {
     const r = await axios.post(`${BASE_URL}/encryption/decrypt`,
       { encryptedBundle, password: userPassword },
       { headers: { Authorization: `Bearer ${accessToken}` } });
     return r.data.decrypted;
-  } catch (err) {
-    console.log('❌ Failed to decrypt:', err.response?.data?.error || err.message);
-    return null;
-  }
+  } catch { return null; }
 };
 
 const verifyContact = async (contactId, fingerprint) => {
@@ -623,14 +711,139 @@ const showMyFingerprint = async () => {
     console.log('\n🔑 YOUR ENCRYPTION KEY FINGERPRINT');
     console.log('━'.repeat(40));
     console.log(r.data.fingerprint);
-    console.log('\n💡 Share this with contacts to verify your identity');
-    console.log('   They can use: /verify <userId> <fingerprint>\n');
+    console.log('\n💡 Share with contacts. They can run: /verify <userId> <fingerprint>\n');
   } catch (err) {
     console.log('❌ Failed to get fingerprint:', err.response?.data?.error || err.message);
   }
 };
 
-// ─── Auth ─────────────────────────────────────────────────────────────────────
+// ── Search ────────────────────────────────────────────────────────────────────
+
+/**
+ * Search messages via GET /search.
+ *
+ * Flags (all optional):
+ *   --sender <name>      filter by sender name
+ *   --from   YYYY-MM-DD  earliest date
+ *   --to     YYYY-MM-DD  latest date
+ *   --here               restrict to current chat
+ *   --type   room|group|personal
+ *   --limit  N           max results (default 20)
+ *
+ * Plain words (not starting with --) become the search term.
+ *
+ * Examples:
+ *   /search meeting
+ *   /search meeting --here
+ *   /search --sender rame --from 2026-03-20
+ *   /search wassup --type room --limit 5
+ */
+const searchMessages = async (args) => {
+  if (!accessToken) { console.log('❌ You need to login first'); return; }
+
+  if (!args.length || (args.length === 1 && args[0] === '--help')) {
+    console.log('\n📋 SEARCH USAGE');
+    console.log('━'.repeat(50));
+    console.log('  /search <term>                   - full-text search');
+    console.log('  /search <term> --here            - search current chat only');
+    console.log('  /search <term> --sender <name>   - filter by sender');
+    console.log('  /search <term> --from YYYY-MM-DD - from date');
+    console.log('  /search <term> --to   YYYY-MM-DD - to date');
+    console.log('  /search <term> --type room|group|personal');
+    console.log('  /search <term> --limit N         - max results');
+    console.log('\n  Flags can be combined:');
+    console.log('  /search meeting --sender rame --from 2026-03-01 --here');
+    console.log('━'.repeat(50) + '\n');
+    return;
+  }
+
+  // Parse args into flags and plain terms
+  const flags = {};
+  const terms = [];
+  let i = 0;
+  while (i < args.length) {
+    if (args[i].startsWith('--')) {
+      const key = args[i].slice(2);
+      const val = args[i + 1] && !args[i + 1].startsWith('--') ? args[i + 1] : null;
+      flags[key] = val ?? true;
+      i += val ? 2 : 1;
+    } else {
+      terms.push(args[i]);
+      i++;
+    }
+  }
+
+  const query = terms.join(' ');
+  const params = new URLSearchParams();
+
+  if (query)         params.set('q',        query);
+  if (flags.sender)  params.set('sender',   flags.sender);
+  if (flags.from)    params.set('from',     flags.from);
+  if (flags.to)      params.set('to',       flags.to);
+  if (flags.type)    params.set('chatType', flags.type);
+  if (flags.limit)   params.set('limit',    flags.limit);
+
+  // --here: restrict to the currently open chat
+  if (flags.here && inChat && currentChat.id !== 'general') {
+    params.set('chatId',   currentChat.id);
+    params.set('chatType', currentChat.type);
+  }
+
+  if (![...params].length) {
+    console.log('❌ Provide at least a search term or one of: --sender, --from, --to');
+    console.log('   Run /search --help for usage.');
+    return;
+  }
+
+  try {
+    const r = await axios.get(`${BASE_URL}/search?${params.toString()}`,
+      { headers: { Authorization: `Bearer ${accessToken}` } });
+
+    const { results, total, query: q } = r.data;
+
+    console.log('\n' + '━'.repeat(60));
+    if (q) console.log(`🔍 Results for "${q}" — ${total} found`);
+    else   console.log(`🔍 Search results — ${total} found`);
+
+    if (flags.sender) console.log(`   Sender : ${flags.sender}`);
+    if (flags.from)   console.log(`   From   : ${flags.from}`);
+    if (flags.to)     console.log(`   To     : ${flags.to}`);
+    if (flags.here)   console.log(`   Chat   : current chat only`);
+    if (flags.type)   console.log(`   Type   : ${flags.type}`);
+    console.log('━'.repeat(60));
+
+    if (!results.length) {
+      console.log('   No messages found.');
+    } else {
+      const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+      results.forEach((msg, idx) => {
+        // Bracket-highlight the matched term for easy scanning
+        const content = q
+          ? msg.content.replace(new RegExp(`(${escapeRegex(q)})`, 'gi'), '【$1】')
+          : msg.content;
+
+        const typeLabel =
+          msg.chatType === 'personal' ? '🔒 personal' :
+          msg.chatType === 'group'    ? '👥 group'    :
+                                        `💬 room`;
+
+        console.log(`\n   ${idx + 1}. [${msg.date}  ${msg.time}]  ${msg.sender}`);
+        console.log(`      ${content}`);
+        console.log(`      ${typeLabel}`);
+      });
+    }
+
+    console.log('\n' + '━'.repeat(60) + '\n');
+  } catch (err) {
+    if (err.response?.status === 400)
+      console.log('❌ ' + err.response.data.error);
+    else
+      console.log('❌ Search failed:', err.response?.data?.error || err.message);
+  }
+};
+
+// ── Auth ──────────────────────────────────────────────────────────────────────
 
 const menu = () => {
   inChat = false;
@@ -663,7 +876,7 @@ const promptLogin = () => {
         refreshToken = response.data.refreshToken;
         sessionId    = response.data.sessionId;
         currentUser  = response.data.user;
-        userPassword = password;   // kept for decrypt endpoint
+        userPassword = password;
 
         console.log('\n✅ Login successful!');
         console.log(`Welcome, ${currentUser.username}!`);
@@ -700,7 +913,8 @@ const promptRegister = () => {
 
 const fetchAvailableUsers = async () => {
   try {
-    const r = await axios.get(`${BASE_URL}/users`, { headers: { Authorization: `Bearer ${accessToken}` } });
+    const r = await axios.get(`${BASE_URL}/users`,
+      { headers: { Authorization: `Bearer ${accessToken}` } });
     const users = r.data.users || r.data || [];
     availablePersonalChats = users
       .filter(u => u._id.toString() !== currentUser.id?.toString())
@@ -711,18 +925,18 @@ const fetchAvailableUsers = async () => {
   }
 };
 
-// ─── Authenticated menu ───────────────────────────────────────────────────────
+// ── Authenticated menu ────────────────────────────────────────────────────────
 
 const showAuthenticatedMenu = () => {
   inChat = false;
   console.log('\n=== Authenticated Menu ===');
-  console.log('1. 💬 Start Personal Chat   🔒 encrypted');
+  console.log('1. 💬 Start Personal Chat   🔒 encrypted (history decryptable)');
   console.log('2. 👥 Join Group Chat');
-  console.log('3. 🔌 Connect to General Chat   (NOT encrypted)');
+  console.log('3. 🔌 Connect to General Chat   (NOT encrypted — by design)');
   console.log('4. 🔑 Verify Token');
   console.log('5. 📱 View My Devices');
   console.log('6. 🚪 Logout');
-  console.log('\n💡 Commands: /fingerprint, /devices, /alerts, /help');
+  console.log('\n💡 Commands: /fingerprint, /verify, /devices, /alerts, /search, /help');
 
   rl.question('\nChoose an option: ', async (input) => {
     if (!input?.trim()) { console.log('❌ Please enter an option'); showAuthenticatedMenu(); return; }
@@ -739,12 +953,13 @@ const showAuthenticatedMenu = () => {
   });
 };
 
-// ─── Sessions ─────────────────────────────────────────────────────────────────
+// ── Session management ────────────────────────────────────────────────────────
 
 const listSessions = async () => {
   if (!accessToken) { console.log('❌ You need to login first'); return; }
   try {
-    const r    = await axios.get(`${BASE_URL}/sessions`, { headers: { Authorization: `Bearer ${accessToken}` } });
+    const r    = await axios.get(`${BASE_URL}/sessions`,
+      { headers: { Authorization: `Bearer ${accessToken}` } });
     const data = r.data.data;
     console.log('\n' + '━'.repeat(60));
     console.log(`📊 YOUR ACTIVE SESSIONS (${data.total})`);
@@ -761,10 +976,13 @@ const listSessions = async () => {
         console.log(`   • Status: ${s.isTrusted ? '✓ Trusted' : '⚠️ New device'}`);
       });
     }
-    console.log('\n' + '━'.repeat(60) + '\n');
+    console.log('\n' + '━'.repeat(60));
+    console.log('Commands: /logout <id>  /logout-other  /trust <id>  /devices details <id>');
+    console.log('━'.repeat(60) + '\n');
   } catch (err) {
     if (err.response?.status === 401) {
-      if (await refreshAccessToken()) await listSessions();
+      const ok = await refreshAccessToken();
+      if (ok) await listSessions();
       else console.log('❌ Session expired. Please login again.');
     } else {
       console.log('❌ Failed to get sessions:', err.response?.data?.error || err.message);
@@ -777,9 +995,7 @@ const showSessionDetails = async (sId) => {
   try {
     const { data: { data: s } } = await axios.get(`${BASE_URL}/sessions/${sId}`,
       { headers: { Authorization: `Bearer ${accessToken}` } });
-    console.log('\n' + '━'.repeat(60));
-    console.log('📋 SESSION DETAILS');
-    console.log('━'.repeat(60));
+    console.log('\n' + '━'.repeat(60) + '\n📋 SESSION DETAILS\n' + '━'.repeat(60));
     console.log(`Session ID: ${s.sessionId}`);
     console.log(`Device: ${s.device.icon} ${s.device.name}`);
     console.log(`OS: ${s.device.fullOs}  Browser: ${s.device.fullBrowser}`);
@@ -798,7 +1014,8 @@ const showSessionDetails = async (sId) => {
 const logoutSession = async (sId) => {
   if (!accessToken) { console.log('❌ You need to login first'); return; }
   try {
-    await axios.delete(`${BASE_URL}/sessions/${sId}`, { headers: { Authorization: `Bearer ${accessToken}` } });
+    await axios.delete(`${BASE_URL}/sessions/${sId}`,
+      { headers: { Authorization: `Bearer ${accessToken}` } });
     console.log('✅ Session terminated successfully');
     await listSessions();
   } catch (err) {
@@ -815,9 +1032,7 @@ const logoutAllOtherDevices = async () => {
       { headers: { Authorization: `Bearer ${accessToken}` } });
     console.log(`✅ ${r.data.message}`);
     await listSessions();
-  } catch (err) {
-    console.log('❌ Failed to logout other devices:', err.response?.data?.error || err.message);
-  }
+  } catch (err) { console.log('❌', err.response?.data?.error || err.message); }
 };
 
 const trustDevice = async (sId) => {
@@ -827,16 +1042,15 @@ const trustDevice = async (sId) => {
       { headers: { Authorization: `Bearer ${accessToken}` } });
     console.log('✅ Device marked as trusted');
     await listSessions();
-  } catch (err) {
-    console.log('❌ Failed to trust device:', err.response?.data?.error || err.message);
-  }
+  } catch (err) { console.log('❌', err.response?.data?.error || err.message); }
 };
 
 const verifyToken = async () => {
   try {
     const t = accessToken || token;
     if (!t) { console.log('❌ No token available'); return; }
-    const r = await axios.post(`${BASE_URL}/verify`, {}, { headers: { Authorization: `Bearer ${t}` } });
+    const r = await axios.post(`${BASE_URL}/verify`, {},
+      { headers: { Authorization: `Bearer ${t}` } });
     console.log('✅ Token is valid! User:', r.data.user);
   } catch {
     console.log('❌ Token is invalid or expired');
@@ -851,9 +1065,7 @@ const cleanupOldSessions = async () => {
       { headers: { Authorization: `Bearer ${accessToken}` } });
     console.log(`✅ ${r.data.message}`);
     await listSessions();
-  } catch (err) {
-    console.log('❌', err.response?.data?.error || err.message);
-  }
+  } catch (err) { console.log('❌', err.response?.data?.error || err.message); }
 };
 
 const cleanupAllSessions = async () => {
@@ -863,12 +1075,34 @@ const cleanupAllSessions = async () => {
       { headers: { Authorization: `Bearer ${accessToken}` } });
     console.log(`✅ ${r.data.message}`);
     await listSessions();
-  } catch (err) {
-    console.log('❌', err.response?.data?.error || err.message);
-  }
+  } catch (err) { console.log('❌', err.response?.data?.error || err.message); }
 };
 
-// ─── Token refresh ────────────────────────────────────────────────────────────
+const forceLogoutSession = async (sId) => {
+  if (!accessToken) { console.log('❌ You need to login first'); return; }
+  try {
+    const r = await axios.post(`${BASE_URL}/sessions/${sId}/force-logout`, {},
+      { headers: { Authorization: `Bearer ${accessToken}` } });
+    console.log(`✅ ${r.data.message}`);
+    await listSessions();
+  } catch (err) { console.log('❌', err.response?.data?.error || err.message); }
+};
+
+const checkSuspiciousSessions = async () => {
+  if (!accessToken) { console.log('❌ You need to login first'); return; }
+  try {
+    const r = await axios.get(`${BASE_URL}/sessions/suspicious`,
+      { headers: { Authorization: `Bearer ${accessToken}` } });
+    if (!r.data.data.length) { console.log('✅ No suspicious sessions found'); return; }
+    console.log('\n⚠️ SUSPICIOUS SESSIONS FOUND');
+    r.data.data.forEach(s => {
+      console.log(`\n🔴 ${s.sessionId} | Risk: ${s.riskScore}/100`);
+      s.reasons.forEach(reason => console.log(`   • ${reason}`));
+    });
+  } catch (err) { console.log('❌', err.response?.data?.error || err.message); }
+};
+
+// ── Token refresh ─────────────────────────────────────────────────────────────
 
 const refreshAccessToken = async () => {
   if (!refreshToken) { console.log('❌ No refresh token available'); return false; }
@@ -912,84 +1146,51 @@ const isTokenExpired = () => {
   } catch { return true; }
 };
 
-const forceLogoutSession = async (sId) => {
-  if (!accessToken) { console.log('❌ You need to login first'); return; }
-  try {
-    const r = await axios.post(`${BASE_URL}/sessions/${sId}/force-logout`, {},
-      { headers: { Authorization: `Bearer ${accessToken}` } });
-    console.log(`✅ ${r.data.message}`);
-    await listSessions();
-  } catch (err) {
-    console.log('❌', err.response?.data?.error || err.message);
-  }
-};
-
-const checkSuspiciousSessions = async () => {
-  if (!accessToken) { console.log('❌ You need to login first'); return; }
-  try {
-    const r = await axios.get(`${BASE_URL}/sessions/suspicious`,
-      { headers: { Authorization: `Bearer ${accessToken}` } });
-    if (!r.data.data.length) { console.log('✅ No suspicious sessions found'); return; }
-    console.log('\n⚠️ SUSPICIOUS SESSIONS FOUND');
-    r.data.data.forEach(s => {
-      console.log(`\n🔴 ${s.sessionId} | Risk: ${s.riskScore}/100`);
-      s.reasons.forEach(reason => console.log(`   • ${reason}`));
-    });
-  } catch (err) {
-    console.log('❌', err.response?.data?.error || err.message);
-  }
-};
-
-// ─── Alerts ───────────────────────────────────────────────────────────────────
+// ── Alerts ────────────────────────────────────────────────────────────────────
 
 const getAlertHistory = async () => {
   if (!accessToken) { console.log('❌ You need to login first'); return; }
   try {
-    const r = await axios.get(`${BASE_URL}/alerts/history`,
+    const r      = await axios.get(`${BASE_URL}/alerts/history`,
       { headers: { Authorization: `Bearer ${accessToken}` } });
     const alerts = r.data.data;
     if (!alerts.length) { console.log('No alerts found'); return; }
-    console.log('\n' + '━'.repeat(60));
-    console.log('🔔 ALERT HISTORY');
-    console.log('━'.repeat(60));
+    console.log('\n' + '━'.repeat(60) + '\n🔔 ALERT HISTORY\n' + '━'.repeat(60));
     alerts.forEach(alert => {
-      console.log(`\n${getAlertIcon(alert.type)} ${alert.title} [${getSeverityColor(alert.severity)}${alert.severity}${colors.reset}]`);
+      const sColor = getSeverityColor(alert.severity);
+      console.log(`\n${getAlertIcon(alert.type)} ${alert.title} [${sColor}${alert.severity}${colors.reset}]`);
       console.log(`   📅 ${new Date(alert.timestamp).toLocaleString()}`);
       console.log(`   📝 ${alert.message}`);
-      if (alert.details?.device)   console.log(`   💻 ${alert.details.device}`);
-      if (alert.details?.location) console.log(`   📍 ${alert.details.location}`);
-      if (alert.actions?.length)   console.log(`   ⚡ ${alert.actions.map(a => a.label).join(', ')}`);
-      console.log(`   🆔 ${alert.id}`);
+      if (alert.details?.device)   console.log(`   💻 Device: ${alert.details.device}`);
+      if (alert.details?.location) console.log(`   📍 Location: ${alert.details.location}`);
+      if (alert.actions?.length)   console.log(`   ⚡ Actions: ${alert.actions.map(a => a.label).join(', ')}`);
+      console.log(`   🆔 ID: ${alert.id}`);
     });
     console.log('━'.repeat(60) + '\n');
-  } catch (err) {
-    console.log('❌ Failed to get alerts:', err.response?.data?.error || err.message);
-  }
+  } catch (err) { console.log('❌ Failed to get alerts:', err.response?.data?.error || err.message); }
 };
 
 const clearAlerts = async () => {
   if (!accessToken) { console.log('❌ You need to login first'); return; }
   try {
-    await axios.delete(`${BASE_URL}/alerts`, { headers: { Authorization: `Bearer ${accessToken}` } });
+    await axios.delete(`${BASE_URL}/alerts`,
+      { headers: { Authorization: `Bearer ${accessToken}` } });
     console.log('✅ All alerts cleared');
-  } catch (err) {
-    console.log('❌', err.response?.data?.error || err.message);
-  }
+  } catch (err) { console.log('❌', err.response?.data?.error || err.message); }
 };
 
 const respondToAlert = async (alertId, action) => {
   if (!accessToken) { console.log('❌ You need to login first'); return; }
   try {
-    const r = await axios.post(`${BASE_URL}/alerts/${alertId}/respond`, { action },
+    const r = await axios.post(`${BASE_URL}/alerts/${alertId}/respond`,
+      { action },
       { headers: { Authorization: `Bearer ${accessToken}` } });
     console.log(`✅ ${r.data.message}`);
     if (action === 'trust_device') await listSessions();
-  } catch (err) {
-    console.log('❌', err.response?.data?.error || err.message);
-  }
+  } catch (err) { console.log('❌', err.response?.data?.error || err.message); }
 };
 
-// ─── Chats ────────────────────────────────────────────────────────────────────
+// ── Chat navigation ───────────────────────────────────────────────────────────
 
 const showPersonalChats = () => {
   console.log('\n=== Available Users for Personal Chats (🔒 E2E Encrypted) ===');
@@ -1009,19 +1210,28 @@ const showPersonalChats = () => {
   });
 };
 
-const startPersonalChat = (userId) => {
-  const user = availablePersonalChats.find(u => u.id === userId);
-  if (!user) { console.log(`❌ User not found.`); showPersonalChats(); return; }
-  currentChat = { id: userId, type: 'personal' };
-  currentRoom = `personal:${userId}`;
+const startPersonalChat = (recipientId) => {
+  const user = availablePersonalChats.find(u => u.id === recipientId);
+  if (!user) { console.log('❌ User not found.'); showPersonalChats(); return; }
+
+  const canonicalId = personalChatId(currentUser.id, recipientId);
+  currentChat = { id: canonicalId, type: 'personal', recipientId };
+  currentRoom = `personal:${canonicalId}`;
+
   console.log(`\nStarting 🔒 encrypted personal chat with ${user.name}...`);
-  if (!socket || !socket.connected) connectWebSocket(true, userId, 'personal');
-  else { socket.emit('join-chat', { chatId: userId, chatType: 'personal' }); enterChat(); }
+  console.log('   Each pair has its own private room. History is decryptable.');
+
+  if (!socket || !socket.connected) {
+    connectWebSocket(true, canonicalId, 'personal');
+  } else {
+    // message-history handler calls enterChat() — don't call it here
+    socket.emit('join-chat', { chatId: canonicalId, chatType: 'personal' });
+  }
 };
 
 const showGroups = () => {
   console.log('\n=== Available Group Chats ===');
-  availableGroups.forEach((g, i) => console.log(`${i + 1}. ${g.name}`));
+  availableGroups.forEach((g, i) => console.log(`${i + 1}. ${g.name} (ID: ${g.id})`));
   console.log('0. Back to Menu');
   rl.question('\nSelect group number: ', (input) => {
     if (input === '0') { showAuthenticatedMenu(); return; }
@@ -1034,26 +1244,34 @@ const showGroups = () => {
 
 const joinGroupChat = (groupId) => {
   const group = availableGroups.find(g => g.id === groupId) || { name: groupId };
-  currentChat = { id: groupId, type: 'group' };
+  currentChat = { id: groupId, type: 'group', recipientId: null };
   currentRoom = `group:${groupId}`;
   console.log(`\nJoining group chat: ${group.name}...`);
   if (!socket || !socket.connected) connectWebSocket(true, groupId, 'group');
-  else { socket.emit('join-chat', { chatId: groupId, chatType: 'group' }); enterChat(); }
+  else socket.emit('join-chat', { chatId: groupId, chatType: 'group' });
+  // message-history handler calls enterChat()
 };
 
 const enterChat = () => {
   inChat = true;
+  // Set recipientOnline from global presence without printing — the
+  // ⏳ notice is printed by message-history after history has loaded.
+  if (currentChat.type === 'personal' && currentChat.recipientId) {
+    recipientOnline = onlineUserIds.has(currentChat.recipientId.toString());
+  } else {
+    recipientOnline = true;
+  }
   rl.setPrompt(`${currentUser.username}@${currentRoom}${currentChat.type === 'personal' ? ' 🔒' : ''}> `);
   rl.prompt();
 };
 
-// ─── WebSocket ────────────────────────────────────────────────────────────────
+// ── WebSocket ─────────────────────────────────────────────────────────────────
 
 const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) => {
   if (!accessToken) { console.log('❌ No access token. Please login again.'); return; }
 
   socket = io('http://localhost:3000', {
-    auth: { token: accessToken },
+    auth:       { token: accessToken },
     transports: ['websocket', 'polling']
   });
 
@@ -1061,8 +1279,6 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     console.log('✅ Connected to chat server');
     if (joinSpecific && chatId && chatType) {
       socket.emit('join-chat', { chatId, chatType });
-      currentChat = { id: chatId, type: chatType };
-      currentRoom = `${chatType}:${chatId}`;
     } else {
       socket.emit('join-room', currentRoom);
     }
@@ -1070,29 +1286,80 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
 
   socket.on('connect_error', (err) => {
     console.log('❌ Connection error:', err.message);
-    if (err.message.includes('auth') || err.message.includes('token'))
-      refreshAccessToken().then(ok => { if (ok) { socket.auth = { token: accessToken }; socket.connect(); } });
+    if (err.message.includes('auth') || err.message.includes('token')) {
+      refreshAccessToken().then(ok => {
+        if (ok) { socket.auth = { token: accessToken }; socket.connect(); }
+      });
+    }
   });
 
-  socket.on('message-history', ({ messages }) => {
+  // ── History ─────────────────────────────────────────────────────────────────
+  //
+  // For encrypted messages:
+  //   - I sent it  → decrypt encryptedContentForSender (our copy)
+  //   - I received → decrypt encryptedContent           (recipient = us)
+
+  socket.on('message-history', async ({ messages }) => {
     if (messages.length > 0) {
       console.log('\n📜 Previous messages:');
       console.log('-'.repeat(40));
-      messages.forEach(msg => {
-        const sender = msg.senderId?.toString() === currentUser.id?.toString() ? 'You' : msg.senderName;
+
+      for (const msg of messages) {
+        const isMine = msg.senderId?.toString() === currentUser.id?.toString();
+        const sender = isMine ? 'You' : msg.senderName;
         const time   = new Date(msg.createdAt).toLocaleTimeString();
-        // History shows encrypted messages as locked — live messages auto-decrypt
-        const label  = msg.isEncrypted ? '[🔒 encrypted]' : (msg.content || '');
-        console.log(`[${time}] ${sender}: ${label}`);
-      });
+
+        if (msg.isEncrypted) {
+          const rawBundle = isMine ? msg.encryptedContentForSender : msg.encryptedContent;
+          if (rawBundle) {
+            try {
+              const bundle    = typeof rawBundle === 'string' ? JSON.parse(rawBundle) : rawBundle;
+              const decrypted = await decryptMessage(bundle);
+              if (decrypted) console.log(`[${time}] ${sender}: ${decrypted}`);
+              else           console.log(`[${time}] ${sender}: [🔒 key mismatch — message from before key change]`);
+            } catch {
+              console.log(`[${time}] ${sender}: [🔒 could not parse bundle]`);
+            }
+          } else {
+            console.log(`[${time}] ${sender}: [🔒 no decryptable copy — sent before history fix]`);
+          }
+        } else {
+          console.log(`[${time}] ${sender}: ${msg.content || ''}`);
+        }
+      }
+
       console.log('━'.repeat(40));
     } else {
       console.log('No previous messages in this chat');
     }
+
+    // Print the recipient-offline notice AFTER history so ordering is correct
+    if (currentChat.type === 'personal' && currentChat.recipientId && !recipientOnline) {
+      const name = availablePersonalChats.find(u => u.id === currentChat.recipientId)?.name || 'The other person';
+      console.log(`⏳ ${name} is not online yet. You can send messages once they connect.`);
+    }
+
     enterChat();
   });
 
+  // ── Global presence ───────────────────────────────────────────────────────
+
   socket.on('online-users', (users) => {
+    onlineUserIds = new Set(users.map(u => u.id?.toString()));
+
+    if (inChat && currentChat.type === 'personal' && currentChat.recipientId) {
+      const was = recipientOnline;
+      recipientOnline = onlineUserIds.has(currentChat.recipientId.toString());
+
+      if (!was && recipientOnline) {
+        const name = availablePersonalChats.find(u => u.id === currentChat.recipientId)?.name || 'The other person';
+        printMessage(`✅ ${name} is online — you can now send messages!`);
+      } else if (was && !recipientOnline) {
+        const name = availablePersonalChats.find(u => u.id === currentChat.recipientId)?.name || 'The other person';
+        printMessage(`⏳ ${name} went offline. Messages blocked until they reconnect.`);
+      }
+    }
+
     if (inChat) {
       console.clear();
       console.log(`👥 Online (${users.length}): ${users.map(u => u.username).join(', ')}`);
@@ -1101,17 +1368,14 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     }
   });
 
-  /**
-   * Incoming message from someone else.
-   * FIX: only decrypt if the message came from ANOTHER user.
-   * The sender already knows their plaintext — the server echoes a confirmation
-   * via `message-sent` instead (see below).
-   */
+  // ── Incoming messages ─────────────────────────────────────────────────────
+
   socket.on('new-message', async (data) => {
     if (!inChat) return;
-
-    // Skip our own messages — those are handled by `message-sent`
+    // Skip our own messages
     if (data.from === currentUser.id || data.from === currentUser._id?.toString()) return;
+    // Skip messages from a different conversation (cross-chat bleed via user: room)
+    if (data.chatId && data.chatId !== currentChat.id) return;
 
     const username = data.fromUsername || data.senderName || 'Unknown';
 
@@ -1128,16 +1392,14 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     }
   });
 
-  /**
-   * FIX: The server sends `message-sent` back to the sender only (not to
-   * recipients) after an encrypted message is saved. This lets the sender see
-   * their own message in plaintext without needing to decrypt it.
-   */
+  // Delivery confirmation for our own encrypted messages
   socket.on('message-sent', (data) => {
     if (!inChat) return;
     const time = new Date(data.createdAt).toLocaleTimeString();
-    printMessage(`[${time}] 🔒 You → ${data.chatType}: [message delivered ✓]`);
+    printMessage(`[${time}] 🔒 You: [delivered ✓]`);
   });
+
+  // ── Security alerts ───────────────────────────────────────────────────────
 
   socket.on('security-alert', (alert) => {
     console.log('\n' + '🔐'.repeat(20));
@@ -1145,16 +1407,17 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
       NEW_DEVICE_LOGIN: '🆕', FORCE_LOGOUT: '⚠️', SESSION_TERMINATED: '🔚',
       TOKEN_THEFT_DETECTED: '🚨', SESSION_EXPIRING: '⏰', SUSPICIOUS_ACTIVITY: '⚠️'
     };
-    const icon   = iconMap[alert.type] || '🔐';
     const sColor = getSeverityColor(alert.severity);
-    console.log(`${icon} ${sColor}${alert.title || alert.type}${colors.reset}`);
+    console.log(`${iconMap[alert.type] || '🔐'} ${sColor}${alert.title || alert.type}${colors.reset}`);
+    console.log('🔐'.repeat(20));
     console.log(alert.message || '');
-    if (alert.details?.device)   console.log(`\n💻 Device: ${alert.details.device}`);
-    if (alert.details?.location) console.log(`📍 Location: ${alert.details.location}`);
-    if (alert.details?.ip)       console.log(`🌍 IP: ${alert.details.ip}`);
-    if (alert.timestamp)         console.log(`🕐 ${new Date(alert.timestamp).toLocaleString()}`);
+    if (alert.details?.device)              console.log(`\n💻 Device: ${alert.details.device}`);
+    if (alert.details?.location)            console.log(`📍 Location: ${alert.details.location}`);
+    if (alert.details?.ip)                  console.log(`🌍 IP: ${alert.details.ip}`);
+    if (alert.details?.riskScore !== undefined) console.log(`📊 Risk: ${alert.details.riskScore}/100`);
+    if (alert.timestamp) console.log(`🕐 ${new Date(alert.timestamp).toLocaleString()}`);
     if (alert.actions?.length) {
-      console.log('\n⚡ Available actions:');
+      console.log('\n⚡ Actions:');
       alert.actions.forEach(a => console.log(`   /respond ${alert.id} ${a.action} - ${a.label}`));
     }
     console.log('🔐'.repeat(20) + '\n');
@@ -1170,8 +1433,9 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
   });
 
   socket.on('rate-limit-status', (s) => {
-    console.log(`\n📊 Msgs: ${s.messages.remaining}/${s.messages.total}  Joins: ${s.joins.remaining}/${s.joins.total}`);
+    console.log(`\n📊 Messages: ${s.messages.remaining}/${s.messages.total}  Joins: ${s.joins.remaining}/${s.joins.total}`);
     if (s.penalized) console.log('⚠️ Account temporarily restricted');
+    console.log('');
   });
 
   socket.on('rate-limit-info', (info) => { if (!inChat) console.log(`\n${info.message}`); });
@@ -1187,20 +1451,23 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
   });
 
   socket.on('user-joined', (data) => {
-    if (inChat && data.userId !== currentUser.id)
-      printMessage(`🟢 ${data.username || 'Unknown'} joined`);
+    if (!inChat || data.userId === currentUser.id) return;
+    printMessage(`🟢 ${data.username || 'Unknown'} joined the room`);
   });
 
   socket.on('user-left', (data) => {
-    if (inChat && data.userId !== currentUser.id)
-      printMessage(`🔴 ${data.username} left`);
+    if (!inChat || data.userId === currentUser.id) return;
+    printMessage(`🔴 ${data.username} left the room`);
   });
 
-  socket.on('joined-chat',  (data)  => { if (inChat) printMessage(`\n✅ ${data.message}`); });
-  socket.on('chat-users',   (users) => {
+  socket.on('joined-chat', (data) => { if (inChat) printMessage(`\n✅ ${data.message}`); });
+
+  socket.on('chat-users', (users) => {
+    // Informational only — presence is driven by online-users
     if (inChat && users.length > 0)
-      printMessage(`\n👥 Users: ${users.map(u => u.username).join(', ')}`);
+      printMessage(`\n👥 In this room: ${users.map(u => u.username).join(', ')}`);
   });
+
   socket.on('user-typing', (data) => {
     if (inChat && data.userId !== currentUser.id && data.isTyping)
       printMessage(`✍️ ${data.username} is typing...`);
@@ -1221,30 +1488,42 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
   });
 };
 
-// ─── Message sending ──────────────────────────────────────────────────────────
+// ── Message sending ───────────────────────────────────────────────────────────
 
 rl.on('line', async (input) => {
   if (!socket || !socket.connected || !inChat) return;
   if (input.startsWith('/')) { await handleCommand(input); return; }
   if (!input.trim()) { rl.prompt(); return; }
 
+  // Block sending in personal chat until recipient is online
+  if (currentChat.type === 'personal' && !recipientOnline) {
+    printMessage(`⏳ Can't send yet — waiting for the other person to connect.`);
+    rl.prompt();
+    return;
+  }
+
   const plaintext   = input.trim();
   let contentToSend = plaintext;
+  let selfContent   = null;
   let isEncrypted   = false;
 
   if (currentChat.type === 'personal') {
     try {
       const keyRes = await axios.get(
-        `${BASE_URL}/encryption/public-key/${currentChat.id}`,
+        `${BASE_URL}/encryption/public-key/${currentChat.recipientId}`,
         { headers: { Authorization: `Bearer ${accessToken}` } }
       );
+
       if (keyRes.data.publicKey) {
-        const bundle = await encryptMessage(plaintext, currentChat.id);
-        if (bundle) {
-          contentToSend = JSON.stringify(bundle);
+        const [bundleForRecipient, bundleForSelf] = await Promise.all([
+          encryptMessage(plaintext, currentChat.recipientId),
+          encryptMessage(plaintext, currentUser.id)
+        ]);
+
+        if (bundleForRecipient && bundleForSelf) {
+          contentToSend = JSON.stringify(bundleForRecipient);
+          selfContent   = JSON.stringify(bundleForSelf);
           isEncrypted   = true;
-          // Show sender's own message immediately in plaintext
-          // The server will also confirm via `message-sent`
           printMessage(`[${new Date().toLocaleTimeString()}] 🔒 You: ${plaintext}`);
         } else {
           console.log('⚠️ Encryption failed — sending plain text');
@@ -1259,36 +1538,43 @@ rl.on('line', async (input) => {
 
   if (currentChat.type === 'personal' || currentChat.type === 'group') {
     socket.emit('send-message', {
-      chatId: currentChat.id,
-      chatType: currentChat.type,
-      content: contentToSend,
+      chatId:      currentChat.id,
+      chatType:    currentChat.type,
+      content:     contentToSend,
+      selfContent,
       isEncrypted
     });
   } else {
     socket.emit('room-message', {
-      roomId: currentRoom,
-      content: contentToSend,
+      roomId:      currentRoom,
+      content:     contentToSend,
       isEncrypted: false
     });
   }
+
   rl.prompt();
 });
 
-// ─── Logout / Cleanup ─────────────────────────────────────────────────────────
+// ── Logout / Cleanup ──────────────────────────────────────────────────────────
 
 const logout = async () => {
   console.log('🚪 Logging out...');
   try {
     if (accessToken) {
       try {
-        await axios.post(`${BASE_URL}/logout`, {}, { headers: { Authorization: `Bearer ${accessToken}` } });
+        await axios.post(`${BASE_URL}/logout`, {},
+          { headers: { Authorization: `Bearer ${accessToken}` } });
         console.log('✅ Server session terminated');
       } catch (err) {
         if (err.response?.status !== 401)
           console.log('⚠️ Error during server logout:', err.response?.data?.error || err.message);
       }
     }
-  } finally { cleanup(); console.log('✅ Logged out successfully!'); menu(); }
+  } finally {
+    cleanup();
+    console.log('✅ Logged out successfully!');
+    menu();
+  }
 };
 
 const getTokenTimeLeft = async () => {
@@ -1305,15 +1591,24 @@ const cleanup = () => {
   if (refreshInterval) { clearInterval(refreshInterval); refreshInterval = null; }
   token = accessToken = refreshToken = sessionId = currentUser = null;
   userPrivateKey = userPublicKey = userPassword = null;
-  currentChat = { id: 'general', type: 'room' };
-  currentRoom = 'general';
-  inChat = false;
+  currentChat    = { id: 'general', type: 'room', recipientId: null };
+  currentRoom    = 'general';
+  inChat         = false;
+  recipientOnline = false;
+  onlineUserIds   = new Set();
   availablePersonalChats = [];
 };
 
-const exitToMenu = () => { inChat = false; showAuthenticatedMenu(); };
+const exitToMenu = () => {
+  console.log('\n🔙 Returning to menu...');
+  if (socket?.connected && currentChat.type !== 'room') {
+    socket.emit('exit-chat', { chatId: currentChat.id, chatType: currentChat.type });
+  }
+  inChat = false;
+  showAuthenticatedMenu();
+};
 
-// ─── Commands ─────────────────────────────────────────────────────────────────
+// ── Command handler ───────────────────────────────────────────────────────────
 
 const handleCommand = async (command) => {
   const parts = command.split(' ');
@@ -1322,41 +1617,57 @@ const handleCommand = async (command) => {
   switch (cmd) {
     case '/help':
       console.log('\n' + '━'.repeat(60));
-      console.log('📋 COMMANDS');
+      console.log('📋 AVAILABLE COMMANDS');
       console.log('━'.repeat(60));
-      console.log('  /join [room]          - Join a room (not encrypted)');
-      console.log('  /personal             - List personal chats (🔒 encrypted)');
-      console.log('  /groups               - Group chats');
-      console.log('  /users                - Users in current chat');
-      console.log('  /clear                - Clear screen');
-      console.log('  /fingerprint          - Your encryption key fingerprint');
-      console.log('  /verify <id> <fp>     - Verify contact fingerprint');
-      console.log('  /devices              - Active devices / sessions');
-      console.log('  /devices details <id> - Session details');
-      console.log('  /devices trust <id>   - Trust a device');
-      console.log('  /status               - Session status');
-      console.log('  /logout [id]          - Logout self or specific session');
-      console.log('  /logout-other         - Logout all other devices');
-      console.log('  /refresh-token        - Refresh access token');
-      console.log('  /alerts               - Alert history');
-      console.log('  /clear-alerts         - Clear alerts');
-      console.log('  /respond <id> <act>   - Respond to alert');
-      console.log('  /force-logout <id>    - Force logout session');
-      console.log('  /suspicious           - Check suspicious sessions');
-      console.log('  /cleanup              - Clean up old sessions');
-      console.log('  /cleanup-all          - Clean up all sessions');
-      console.log('  /limits               - Rate limit status');
-      console.log('  /token                - Token info');
-      console.log('  /quit                 - Exit');
+      console.log('📱 CHAT:');
+      console.log('  /join [room]              - Join a general room');
+      console.log('  /personal                 - List personal chats');
+      console.log('  /groups                   - List group chats');
+      console.log('  /users                    - Users in current chat');
+      console.log('  /clear                    - Clear screen');
+      console.log('  /exit                     - Leave chat → menu');
+      console.log('  /fingerprint              - Your encryption fingerprint');
+      console.log('  /verify <id> <fp>         - Verify contact fingerprint');
+      console.log('\n🔍 SEARCH:');
+      console.log('  /search <term>            - Full-text search');
+      console.log('  /search <term> --here     - Search current chat only');
+      console.log('  /search --sender <name>   - Search by sender');
+      console.log('  /search --from YYYY-MM-DD - Search from date');
+      console.log('  /search --to   YYYY-MM-DD - Search to date');
+      console.log('  /search --type room|group - Search by chat type');
+      console.log('  /search --limit N         - Max results');
+      console.log('  /search --help            - Full search usage');
+      console.log('\n🔐 SESSION:');
+      console.log('  /devices                  - Active sessions');
+      console.log('  /devices details <id>     - Session details');
+      console.log('  /devices trust <id>       - Trust a device');
+      console.log('  /status                   - Full session status');
+      console.log('  /logout [id]              - Logout self or session');
+      console.log('  /logout-other             - Logout all other devices');
+      console.log('  /refresh-token            - Manually refresh token');
+      console.log('  /token                    - Token info');
+      console.log('  /alerts                   - Alert history');
+      console.log('  /clear-alerts             - Clear alerts');
+      console.log('  /respond <id> <action>    - Respond to alert');
+      console.log('  /force-logout <id>        - Force logout session');
+      console.log('  /suspicious               - Suspicious sessions');
+      console.log('  /cleanup                  - Clean up old sessions');
+      console.log('  /cleanup-all              - Clean up all sessions');
+      console.log('  /limits                   - Rate limit status');
+      console.log('  /quit                     - Exit app');
       console.log('━'.repeat(60) + '\n');
       break;
 
-    case '/exit': exitToMenu(); break;
+    case '/exit':
+      exitToMenu();
+      break;
 
     case '/join':
       if (!parts[1]) { console.log('❌ Usage: /join <roomName>'); break; }
+      if (socket?.connected && currentChat.type !== 'room')
+        socket.emit('exit-chat', { chatId: currentChat.id, chatType: currentChat.type });
       currentRoom = parts[1];
-      currentChat = { id: parts[1], type: 'room' };
+      currentChat = { id: parts[1], type: 'room', recipientId: null };
       socket?.emit('join-room', currentRoom);
       rl.setPrompt(`${currentUser.username}@${currentRoom}> `);
       rl.prompt();
@@ -1376,24 +1687,33 @@ const handleCommand = async (command) => {
       else console.log('👥 In general room — use /personal or /groups');
       break;
 
-    case '/clear': console.clear(); break;
+    case '/clear':
+      console.clear();
+      break;
 
-    case '/fingerprint': await showMyFingerprint(); break;
+    case '/fingerprint':
+      await showMyFingerprint();
+      break;
 
     case '/verify':
       if (parts.length < 3) console.log('❌ Usage: /verify <userId> <fingerprint>');
       else await verifyContact(parts[1], parts.slice(2).join(' '));
       break;
 
+    // ── Search ────────────────────────────────────────────────────────────────
+    case '/search':
+      await searchMessages(parts.slice(1));
+      break;
+
     case '/devices':
     case '/sessions':
-      if (parts[1] === 'details' && parts[2])      await showSessionDetails(parts[2]);
-      else if (parts[1] === 'trust' && parts[2])   await trustDevice(parts[2]);
-      else                                          await listSessions();
+      if (parts[1] === 'details' && parts[2])    await showSessionDetails(parts[2]);
+      else if (parts[1] === 'trust' && parts[2]) await trustDevice(parts[2]);
+      else                                        await listSessions();
       break;
 
     case '/limits':
-      console.log('\n⏱️ Rate Limits: 60 msgs/min, 10 joins/min, 5 logins/15min\n');
+      console.log('\n⏱️ Rate Limits: 60 msgs/min · 10 joins/min · 5 logins/15min\n');
       if (socket?.connected) socket.emit('get-rate-limit-status');
       break;
 
@@ -1401,22 +1721,26 @@ const handleCommand = async (command) => {
       if (parts.length > 1) await logoutSession(parts[1]); else await logout();
       break;
 
-    case '/logout-other': await logoutAllOtherDevices(); break;
+    case '/logout-other':
+      await logoutAllOtherDevices();
+      break;
 
     case '/force-logout':
       if (parts.length > 1) await forceLogoutSession(parts[1]);
       else console.log('Usage: /force-logout <sessionId>');
       break;
 
-    case '/suspicious': await checkSuspiciousSessions(); break;
+    case '/suspicious':
+      await checkSuspiciousSessions();
+      break;
 
     case '/trust':
       if (parts.length > 1) await trustDevice(parts[1]);
       else console.log('❌ Usage: /trust <sessionId>');
       break;
 
-    case '/cleanup':      await cleanupOldSessions();  break;
-    case '/cleanup-all':  await cleanupAllSessions();  break;
+    case '/cleanup':     await cleanupOldSessions(); break;
+    case '/cleanup-all': await cleanupAllSessions(); break;
 
     case '/refresh-token':
       console.log('🔄 Manually refreshing token...');
@@ -1424,7 +1748,7 @@ const handleCommand = async (command) => {
       break;
 
     case '/show-refresh':
-      console.log(`Has refresh token: ${refreshToken ? '✅ Yes' : '❌ No'}`);
+      console.log(`\nHas refresh token: ${refreshToken ? '✅ Yes' : '❌ No'}`);
       if (refreshToken) {
         try {
           const p = JSON.parse(atob(refreshToken.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
@@ -1436,9 +1760,18 @@ const handleCommand = async (command) => {
     case '/token':
       if (!accessToken) { console.log('❌ No token available'); break; }
       try {
-        const p = JSON.parse(atob(accessToken.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
-        const t = Math.round((p.exp * 1000 - Date.now()) / 60000);
-        console.log(`\n🔐 Token | User: ${p.userId} | Session: ${p.sessionId?.substring(0, 8)}... | v${p.version || 1} | ${t} min left | ${t < 5 ? '⚠️' : '✅'}\n`);
+        const p  = JSON.parse(atob(accessToken.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
+        const t  = Math.round((p.exp * 1000 - Date.now()) / 60000);
+        console.log('\n🔐 TOKEN INFORMATION');
+        console.log('━'.repeat(40));
+        console.log(`User ID    : ${p.userId}`);
+        console.log(`Session ID : ${p.sessionId?.substring(0, 8)}...`);
+        console.log(`Type       : ${p.type}`);
+        console.log(`Version    : ${p.version || 1}`);
+        console.log(`Issued     : ${new Date(p.iat * 1000).toLocaleString()}`);
+        console.log(`Expires    : ${new Date(p.exp * 1000).toLocaleString()}`);
+        console.log(`Time left  : ${t} minutes  ${t < 5 ? '⚠️' : '✅'}`);
+        console.log('━'.repeat(40) + '\n');
       } catch { console.log('❌ Could not decode token'); }
       break;
 
@@ -1448,19 +1781,22 @@ const handleCommand = async (command) => {
     case '/respond':
       if (parts.length < 3) {
         console.log('❌ Usage: /respond <alertId> <action>');
-        console.log('Actions: trust_device, block_device, extend_session, acknowledge, dismiss, reset_password, secure_account');
+        console.log('Actions: trust_device, block_device, extend_session, acknowledge,');
+        console.log('         dismiss, reset_password, secure_account, review_activity');
       } else {
         await respondToAlert(parts[1], parts[2]);
       }
       break;
 
     case '/status':
-      console.log('\n📊 SESSION STATUS');
-      console.log('━'.repeat(40));
-      console.log(`User: ${currentUser?.username || 'N/A'}  Logged in: ${currentUser ? '✅' : '❌'}`);
-      console.log(`accessToken: ${accessToken ? '✅' : '❌'}  refreshToken: ${refreshToken ? '✅' : '❌'}`);
-      console.log(`Encryption: ${userPrivateKey ? '🔐 Ready' : '⚠️ Not initialized'}`);
-      console.log(`Room: ${currentRoom}  In chat: ${inChat ? '✅' : '❌'}`);
+      console.log('\n📊 SESSION STATUS\n' + '━'.repeat(40));
+      console.log(`Logged in       : ${currentUser ? '✅' : '❌'}  User: ${currentUser?.username || 'N/A'}`);
+      console.log(`Access token    : ${accessToken ? '✅' : '❌'}`);
+      console.log(`Refresh token   : ${refreshToken ? '✅' : '❌'}`);
+      console.log(`Encryption      : ${userPrivateKey ? '🔐 Ready' : '⚠️ Not init'}`);
+      console.log(`Room            : ${currentRoom}`);
+      console.log(`In chat         : ${inChat ? '✅' : '❌'}`);
+      console.log(`Recipient online: ${recipientOnline ? '✅' : '❌'}`);
       console.log(`Token expires in: ${await getTokenTimeLeft()}`);
       console.log('━'.repeat(40) + '\n');
       break;
@@ -1473,11 +1809,11 @@ const handleCommand = async (command) => {
   }
 };
 
-// ─── Entry point ──────────────────────────────────────────────────────────────
+// ── Entry point ───────────────────────────────────────────────────────────────
 
 console.log('Welcome to Terminal Chat!');
-console.log('💡 Option 1 (Personal Chat) = 🔒 end-to-end encrypted');
-console.log('   Option 3 (General Chat)  = no encryption (by design)');
+console.log('💡 Option 1 (Personal Chat) = 🔒 end-to-end encrypted — each pair has a private room');
+console.log('   Option 3 (General Chat)  = no encryption (room messages are never encrypted)');
 console.log('🔍 Checking server connection...');
 
 checkServerHealth().then(isHealthy => {
@@ -1485,7 +1821,11 @@ checkServerHealth().then(isHealthy => {
   menu();
 });
 
-process.on('SIGINT', () => { console.log('\n\n👋 Goodbye!'); cleanup(); process.exit(0); });// src/server.js
+process.on('SIGINT', () => {
+  console.log('\n\n👋 Goodbye!');
+  cleanup();
+  process.exit(0);
+});// src/server.js
 import http from 'http';
 import app from './app.js';
 import db from './config/db.js';
@@ -1932,16 +2272,14 @@ class ChatDatabase
     this.db = null;
     this.connectionPromise = null;
   }
-  
+
   async connect()
   {
-    // If already connected, return existing connection
     if (this.db) {
       console.log('📊 Using existing database connection');
       return this.db;
     }
 
-    // If connection is in progress, wait for it
     if (this.connectionPromise) {
       console.log('⏳ Waiting for existing connection attempt...');
       return this.connectionPromise;
@@ -1953,28 +2291,27 @@ class ChatDatabase
 
   async _connect()
   {
-    try{
+    try {
       console.log('🔄 Attempting to connect to MongoDB...');
-      
+
       this.client = new MongoClient(this.uri, {
         connectTimeoutMS: 10000,
         serverSelectionTimeoutMS: 10000
       });
-      
+
       await this.client.connect();
       console.log('✅ MongoDB client connected');
-      
+
       this.db = this.client.db('chat_socket');
       console.log('✅ Database selected: chat_socket');
-      
-      // Create indexes
+
       await this.createIndexes();
-      
+
       console.log('✅ Database connection fully established');
       console.log(`📊 Database state: ${!!this.db}`);
-      
+
       return this.db;
-    } catch (error){
+    } catch (error) {
       console.error('❌ MongoDB connection error:', error);
       this.connectionPromise = null;
       throw error;
@@ -1985,43 +2322,57 @@ class ChatDatabase
   {
     try {
       console.log('🔧 Creating indexes...');
-      
+
+      // Message indexes
       await this.db.collection('messages').createIndex({ chatId: 1, chatType: 1, createdAt: -1 });
       await this.db.collection('messages').createIndex({ roomId: 1, createdAt: -1 });
+
+      // Full-text search index — covers content and senderName.
+      // MongoDB only allows one $text index per collection.
+      // Encrypted messages have content: null so they are naturally excluded.
+      await this.db.collection('messages').createIndex(
+        { content: 'text', senderName: 'text' },
+        { name: 'messages_text_search', default_language: 'english' }
+      );
+
+      // Session indexes
       await this.db.collection('sessions').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
       await this.db.collection('sessions').createIndex({ userId: 1, isActive: 1 });
       await this.db.collection('sessions').createIndex({ accessToken: 1 }, { unique: true });
       await this.db.collection('sessions').createIndex({ refreshToken: 1 }, { unique: true, sparse: true });
-      
+
       console.log('✅ Indexes created successfully');
     } catch (error) {
-      console.error('❌ Error creating indexes:', error);
+      // Index already exists errors (code 85/86) are harmless on restart
+      if (error.code === 85 || error.code === 86) {
+        console.log('ℹ️  Indexes already exist — skipping');
+      } else {
+        console.error('❌ Error creating indexes:', error);
+      }
     }
   }
 
-  // Add method to check connection
   isConnected()
   {
     return !!this.db && !!this.client;
   }
 
-  // Add method to get connection status
   getStatus()
   {
     return {
-      isConnected: !!this.db,
-      hasClient: !!this.client,
+      isConnected:  !!this.db,
+      hasClient:    !!this.client,
       databaseName: this.db?.databaseName,
-      timestamp: new Date().toISOString()
+      timestamp:    new Date().toISOString()
     };
   }
 
   async close()
   {
-    if (this.client){
+    if (this.client) {
       await this.client.close();
-      this.client = null;
-      this.db = null;
+      this.client            = null;
+      this.db                = null;
       this.connectionPromise = null;
       console.log('👋 Disconnected from MongoDB');
     }
@@ -2037,15 +2388,19 @@ class SocketServer {
   constructor() {
     this.io = null;
     this.connectedUsers = new Map();
-    this.activeRooms = new Map();
+    this.activeRooms    = new Map();
   }
+
+  // ── Initialization ──────────────────────────────────────────────────────────
 
   initialize(server) {
     this.rateLimiter = rateLimiter;
+
     this.io = new Server(server, {
       cors: { origin: '*', methods: ['GET', 'POST'] }
     });
 
+    // Authentication middleware
     this.io.use(async (socket, next) => {
       try {
         const token = socket.handshake.auth.token;
@@ -2059,8 +2414,8 @@ class SocketServer {
 
         try {
           const base64Url = token.split('.')[1];
-          const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
-          const payload = JSON.parse(atob(base64));
+          const base64    = base64Url.replace(/-/g, '+').replace(/_/g, '/');
+          const payload   = JSON.parse(atob(base64));
           console.log('Token payload:', payload);
         } catch (e) {
           console.log('Could not decode token payload');
@@ -2068,8 +2423,8 @@ class SocketServer {
 
         const user = await authService.verifyToken(token);
 
-        socket.userId   = user.id || user.userId;
-        socket.username = user.username;
+        socket.userId    = user.id || user.userId;
+        socket.username  = user.username;
         socket.sessionId = user.sessionId;
 
         console.log(`✅ WebSocket authenticated for user: ${socket.username}`);
@@ -2080,13 +2435,13 @@ class SocketServer {
       }
     });
 
-    this.io.on('connection', (socket) => {
-      this.handleConnection(socket);
-    });
+    this.io.on('connection', (socket) => this.handleConnection(socket));
 
     console.log('WebSocket server initialized');
     return this.io;
   }
+
+  // ── Rate limiting helper ────────────────────────────────────────────────────
 
   async checkRateLimit(socket, event, limitKey) {
     const allowed = await this.rateLimiter.checkSocketLimiter(socket, event, limitKey);
@@ -2094,9 +2449,12 @@ class SocketServer {
     return allowed;
   }
 
+  // ── Connection handler ──────────────────────────────────────────────────────
+
   handleConnection(socket) {
     console.log(`User connected: ${socket.username} (${socket.userId})`);
 
+    // Join user and session rooms so security alerts can reach this socket
     socket.join(`user:${socket.userId}`);
     socket.join(`session:${socket.sessionId}`);
 
@@ -2111,7 +2469,7 @@ class SocketServer {
     this.sendRateLimitStatus(socket);
     this.broadcastOnlineUsers();
 
-    // ── join-chat ────────────────────────────────────────────────────────────
+    // ── join-chat ─────────────────────────────────────────────────────────────
 
     socket.on('join-chat', async ({ chatId, chatType }) => {
       if (!await this.checkRateLimit(socket, 'join-chat', 'socket_joins')) return;
@@ -2119,12 +2477,13 @@ class SocketServer {
       try {
         const roomName = `${chatType}:${chatId}`;
 
+        // Leave all rooms except the socket's own room
         Array.from(socket.rooms).forEach(room => {
           if (room !== socket.id) socket.leave(room);
         });
 
         socket.join(roomName);
-        // Re-join personal rooms so security alerts still reach this socket
+        // Re-join user/session rooms so security alerts still reach this socket
         socket.join(`user:${socket.userId}`);
         socket.join(`session:${socket.sessionId}`);
 
@@ -2138,7 +2497,7 @@ class SocketServer {
         socket.emit('message-history', { chatId, chatType, messages });
 
         socket.to(roomName).emit('user-joined', {
-          userId: socket.userId,
+          userId:   socket.userId,
           username: socket.username
         });
 
@@ -2147,12 +2506,25 @@ class SocketServer {
           chatType,
           message: `You joined ${chatType} chat: ${chatId}`
         });
+
+        // Proactively tell the joining socket who else is already in the room.
+        // This is more reliable than the client sending a separate get-chat-users
+        // request (which races against the async join-chat processing and often
+        // returns an empty list before activeRooms is updated).
+        const usersInRoom = this.activeRooms.get(roomName) || new Set();
+        const userList = Array.from(usersInRoom)
+          .map(uid => ({
+            id:       uid,
+            username: this.connectedUsers.get(uid)?.username
+          }))
+          .filter(u => u.username);
+        socket.emit('chat-users', userList);
       } catch (err) {
         socket.emit('error', { message: 'Failed to join chat: ' + err.message });
       }
     });
 
-    // ── join-room ────────────────────────────────────────────────────────────
+    // ── join-room ─────────────────────────────────────────────────────────────
 
     socket.on('join-room', async (roomId) => {
       if (!await this.checkRateLimit(socket, 'join-room', 'socket_joins')) return;
@@ -2167,13 +2539,13 @@ class SocketServer {
         const messageHistory = await messageRepository.getRoomMessages(roomId, 50);
 
         socket.emit('message-history', {
-          chatId: roomId,
+          chatId:   roomId,
           chatType: 'room',
           messages: messageHistory
         });
 
         socket.to(roomId).emit('user-joined', {
-          userId: socket.userId,
+          userId:   socket.userId,
           username: socket.username,
           roomId
         });
@@ -2182,9 +2554,20 @@ class SocketServer {
       }
     });
 
-    // ── send-message (personal / group) ─────────────────────────────────────
+    // ── send-message (personal / group) ──────────────────────────────────────
+    //
+    // For encrypted personal messages the client sends TWO bundles:
+    //
+    //   content     — encrypted with the RECIPIENT's public key
+    //                 (only the recipient can decrypt this)
+    //
+    //   selfContent — encrypted with the SENDER's own public key
+    //                 (the sender decrypts this when viewing history)
+    //
+    // Both are stored in the message document so history is readable by
+    // both parties without any server-side decryption.
 
-    socket.on('send-message', async ({ chatId, chatType, content, isEncrypted }) => {
+    socket.on('send-message', async ({ chatId, chatType, content, selfContent, isEncrypted }) => {
       if (!await this.checkRateLimit(socket, 'send-message', 'socket_messages')) return;
 
       try {
@@ -2201,35 +2584,44 @@ class SocketServer {
           console.log(`🔒 Storing encrypted message in ${chatType} chat: ${chatId}`);
 
           savedMessage = await messageRepository.createEncryptedMessage({
-            content: null,               // never store plaintext
-            encryptedContent: content,   // the RSA+AES bundle
-            senderId: socket.userId,
+            content:                   null,          // plaintext never stored
+            encryptedContent:          content,       // recipient's copy
+            encryptedContentForSender: selfContent,   // sender's own copy for history
+            senderId:   socket.userId,
             senderName: socket.username,
             chatId,
             chatType,
             isEncrypted: true
           });
 
-          // FIX: send the ENCRYPTED bundle only to the recipient(s), not the sender.
-          // The sender already knows what they typed — echoing the bundle back to
-          // them would just cause a failed decrypt (wrong private key).
-          socket.to(roomName).emit('new-message', {
-            from:        socket.userId,
-            fromUsername: socket.username,
-            content:     savedMessage.encryptedContent,
-            isEncrypted: true,
-            chatType,
-            chatId,
-            createdAt:   savedMessage.createdAt
-          });
+          // For personal chats, deliver exclusively via user:<recipientId>.
+          // Every socket joins user:<userId> on connect and never leaves it,
+          // so this reaches the recipient whether they are in the chat room
+          // or browsing the menu — with no duplicates.
+          // (Sending to both the room AND the user room caused each message
+          //  to appear twice when the recipient was inside the chat.)
+          // Parse the sorted-pair chatId to find the recipient's userId.
+          // socket.userId may be a MongoDB ObjectId object, not a plain string,
+          // so convert it before comparing — otherwise !== always returns true
+          // and .find() returns the first element regardless of value.
+          const myId        = socket.userId.toString();
+          const userIds     = chatId.split('_');
+          const recipientId = userIds.find(id => id !== myId);
+          if (recipientId) {
+            socket.to(`user:${recipientId}`).emit('new-message', {
+              from:         socket.userId,
+              fromUsername: socket.username,
+              content:      savedMessage.encryptedContent,
+              isEncrypted:  true,
+              chatType,
+              chatId,
+              createdAt:    savedMessage.createdAt
+            });
+          }
 
-          // FIX: echo the PLAINTEXT back to the sender only, so they see their
-          // own message instead of a blank screen.
-          // We recover the original plaintext from `content` (the raw bundle string
-          // was what was passed in, but we actually need the original message text).
-          // Since the server never stored plaintext, we derive the display content
-          // from a special field the client will now send alongside the bundle.
-          // For now, emit a delivery confirmation so the sender knows it sent.
+          // Delivery confirmation to the sender.
+          // The sender already displayed their message locally in plaintext,
+          // so we only need to confirm the message was saved.
           socket.emit('message-sent', {
             chatId,
             chatType,
@@ -2248,15 +2640,15 @@ class SocketServer {
             chatType
           });
 
-          // Broadcast to everyone in the room including sender
+          // Broadcast to everyone in the room including the sender
           this.io.to(roomName).emit('new-message', {
-            from:        socket.userId,
+            from:         socket.userId,
             fromUsername: socket.username,
-            content:     savedMessage.content,
-            isEncrypted: false,
+            content:      savedMessage.content,
+            isEncrypted:  false,
             chatType,
             chatId,
-            createdAt:   savedMessage.createdAt
+            createdAt:    savedMessage.createdAt
           });
         }
 
@@ -2266,15 +2658,7 @@ class SocketServer {
       }
     });
 
-    // ── send-message with plaintext echo (updated client sends original text) ─
-    //
-    // The client now sends { chatId, chatType, content, isEncrypted, plaintext }
-    // where `plaintext` is the original message before encryption.
-    // We use this to echo back to the sender without needing server-side decrypt.
-    //
-    // This is handled inside send-message above via `message-sent`.
-
-    // ── private-message ──────────────────────────────────────────────────────
+    // ── private-message ───────────────────────────────────────────────────────
 
     socket.on('private-message', async (data) => {
       if (!await this.checkRateLimit(socket, 'private-message', 'socket_messages')) return;
@@ -2283,11 +2667,11 @@ class SocketServer {
         const { to, content, isEncrypted } = data;
         const recipient = this.connectedUsers.get(to);
 
-        let messageData = {
-          senderId:   socket.userId,
-          senderName: socket.username,
-          chatId:     to,
-          chatType:   'private',
+        const messageData = {
+          senderId:    socket.userId,
+          senderName:  socket.username,
+          chatId:      to,
+          chatType:    'private',
           recipientId: to
         };
 
@@ -2296,9 +2680,9 @@ class SocketServer {
         if (isEncrypted && content && content.startsWith('{')) {
           savedMessage = await messageRepository.createEncryptedMessage({
             ...messageData,
-            content: null,
+            content:          null,
             encryptedContent: content,
-            isEncrypted: true
+            isEncrypted:      true
           });
         } else {
           savedMessage = await messageRepository.createMessage({ ...messageData, content });
@@ -2306,11 +2690,11 @@ class SocketServer {
 
         if (recipient) {
           this.io.to(recipient.socketId).emit('private-message', {
-            from:        socket.userId,
+            from:         socket.userId,
             fromUsername: socket.username,
-            content:     savedMessage.content || savedMessage.encryptedContent,
-            isEncrypted: isEncrypted || false,
-            timestamp:   new Date()
+            content:      savedMessage.content || savedMessage.encryptedContent,
+            isEncrypted:  isEncrypted || false,
+            timestamp:    new Date()
           });
         } else {
           socket.emit('error', { message: 'User is offline' });
@@ -2345,12 +2729,12 @@ class SocketServer {
         });
 
         this.io.to(roomId).emit('room-message', {
-          from:        socket.userId,
+          from:         socket.userId,
           fromUsername: socket.username,
-          content:     savedMessage.content,
-          isEncrypted: false,
+          content:      savedMessage.content,
+          isEncrypted:  false,
           roomId,
-          timestamp:   new Date()
+          timestamp:    new Date()
         });
       } catch (err) {
         console.error('Failed to send room message:', err);
@@ -2358,27 +2742,40 @@ class SocketServer {
       }
     });
 
-    // ── misc ──────────────────────────────────────────────────────────────────
+    // ── Rate limit status ─────────────────────────────────────────────────────
 
     socket.on('get-rate-limit-status', async () => {
-      const status = await this.rateLimiter.getUserStatus(socket.userId, socket.handshake.address);
+      const status = await this.rateLimiter.getUserStatus(
+        socket.userId,
+        socket.handshake.address
+      );
       socket.emit('rate-limit-status', status);
     });
 
+    // ── Chat users ────────────────────────────────────────────────────────────
+
     socket.on('get-chat-users', async (data) => {
       if (!await this.checkRateLimit(socket, 'get-chat-users', 'socket_events')) return;
+
       try {
         const { chatId, chatType } = data;
-        const roomName = `${chatType}:${chatId}`;
+        const roomName    = `${chatType}:${chatId}`;
         const usersInChat = this.activeRooms.get(roomName) || new Set();
+
         const userList = Array.from(usersInChat)
-          .map(userId => ({ id: userId, username: this.connectedUsers.get(userId)?.username }))
+          .map(userId => ({
+            id:       userId,
+            username: this.connectedUsers.get(userId)?.username
+          }))
           .filter(u => u.username);
+
         socket.emit('chat-users', userList);
       } catch (err) {
         socket.emit('error', { message: 'Failed to get chat users: ' + err.message });
       }
     });
+
+    // ── Message history (also used by get-room-users) ─────────────────────────
 
     socket.on('get-room-users', async (data) => {
       try {
@@ -2388,21 +2785,31 @@ class SocketServer {
           : await messageRepository.getChatMessages(chatId, chatType, limit);
         socket.emit('message-history', { chatId, chatType, messages });
       } catch (err) {
-        socket.emit('error', { message: 'Failed to get room users: ' + err.message });
+        socket.emit('error', { message: 'Failed to get messages: ' + err.message });
       }
     });
 
+    // ── Typing indicator ──────────────────────────────────────────────────────
+
     socket.on('typing', (data) => {
-      // Not awaiting intentionally — typing events are fire-and-forget
+      // Not awaited — typing is fire-and-forget
       this.checkRateLimit(socket, 'typing', 'socket_events').then(allowed => {
         if (!allowed) return;
         try {
           const { roomId, chatId, chatType, isTyping } = data;
           if (roomId) {
-            socket.to(roomId).emit('user-typing', { userId: socket.userId, username: socket.username, isTyping });
+            socket.to(roomId).emit('user-typing', {
+              userId:   socket.userId,
+              username: socket.username,
+              isTyping
+            });
           } else if (chatId && chatType) {
             socket.to(`${chatType}:${chatId}`).emit('user-typing', {
-              userId: socket.userId, username: socket.username, isTyping, chatId, chatType
+              userId:   socket.userId,
+              username: socket.username,
+              isTyping,
+              chatId,
+              chatType
             });
           }
         } catch (err) {
@@ -2411,57 +2818,93 @@ class SocketServer {
       });
     });
 
+    // ── Exit chat ─────────────────────────────────────────────────────────────
+
     socket.on('exit-chat', (data) => {
       try {
         const { chatId, chatType } = data;
         const roomName = `${chatType}:${chatId}`;
+
         socket.leave(roomName);
+
         if (this.activeRooms.has(roomName)) {
           this.activeRooms.get(roomName).delete(socket.userId);
           if (this.activeRooms.get(roomName).size === 0) this.activeRooms.delete(roomName);
+
           socket.to(roomName).emit('user-left', {
-            userId: socket.userId, username: socket.username, roomName, chatId, chatType
+            userId:   socket.userId,
+            username: socket.username,
+            roomName,
+            chatId,
+            chatType
           });
         }
+
         console.log(`${socket.username} left ${chatType} chat: ${chatId}`);
       } catch (err) {
         socket.emit('error', { message: 'Failed to exit chat: ' + err.message });
       }
     });
 
+    // ── Leave room ────────────────────────────────────────────────────────────
+
     socket.on('leave-room', (roomId) => {
       try {
         socket.leave(roomId);
+
         const roomName = `room:${roomId}`;
         if (this.activeRooms.has(roomName)) {
           this.activeRooms.get(roomName).delete(socket.userId);
           if (this.activeRooms.get(roomName).size === 0) this.activeRooms.delete(roomName);
         }
-        socket.to(roomId).emit('user-left', { userId: socket.userId, username: socket.username, roomId });
+
+        socket.to(roomId).emit('user-left', {
+          userId:   socket.userId,
+          username: socket.username,
+          roomId
+        });
+
         console.log(`${socket.username} left room: ${roomId}`);
       } catch (err) {
         socket.emit('error', { message: 'Failed to leave room: ' + err.message });
       }
     });
 
+    // ── Disconnect ────────────────────────────────────────────────────────────
+
     socket.on('disconnect', () => {
       console.log(`User disconnected: ${socket.username}`);
+
       this.activeRooms.forEach((users, roomName) => {
         if (users.has(socket.userId)) {
           users.delete(socket.userId);
           if (users.size === 0) this.activeRooms.delete(roomName);
-          this.io.to(roomName).emit('user-left', { userId: socket.userId, username: socket.username });
+
+          this.io.to(roomName).emit('user-left', {
+            userId:   socket.userId,
+            username: socket.username
+          });
         }
       });
+
       this.connectedUsers.delete(socket.userId);
       this.broadcastOnlineUsers();
     });
   }
 
+  // ── Helpers ─────────────────────────────────────────────────────────────────
+
   async sendRateLimitStatus(socket) {
-    const status = await this.rateLimiter.getUserStatus(socket.userId, socket.handshake.address);
+    const status = await this.rateLimiter.getUserStatus(
+      socket.userId,
+      socket.handshake.address
+    );
     socket.emit('rate-limit-info', {
-      limits: { messages: '60 per minute', joins: '10 per minute', events: '120 per minute' },
+      limits: {
+        messages: '60 per minute',
+        joins:    '10 per minute',
+        events:   '120 per minute'
+      },
       current: status,
       message: 'Rate limiting is active. Use /limits to check your status.'
     });
@@ -2469,7 +2912,8 @@ class SocketServer {
 
   getOnlineUsers() {
     return Array.from(this.connectedUsers.entries()).map(([id, data]) => ({
-      id, username: data.username
+      id,
+      username: data.username
     }));
   }
 
@@ -3693,28 +4137,32 @@ class AlertService {
 
 export default new AlertService();import keyManager from '../crypto/keyManager.js';
 import messageEncryption from '../crypto/messageEncryption.js';
-import keyExchange from '../crypto/keyExchange.js';
 import userRepository from '../modules/user/user.repository.js';
 
 class EncryptionService {
 
+  // ── Key generation helpers ──────────────────────────────────────────────────
+
   /**
-   * Generate keys and persist the encrypted private key to MongoDB.
-   * Private key is encrypted with the user's password before storage,
-   * so the server never holds a plaintext private key at rest.
+   * Generate a fresh RSA key pair, encrypt the private key with the user's
+   * password, and persist everything to MongoDB.
+   *
+   * The server never stores a plaintext private key — the blob in MongoDB is
+   * already AES-256-GCM encrypted by KeyManager.encryptWithPassword before it
+   * is written.
    */
   async _generateAndStoreKeys(userId, password) {
     const { publicKey, privateKey } = await keyManager.generateRSAKeyPair();
     const fingerprint = keyManager.generateFingerprint(publicKey);
 
-    // Encrypt private key with password and store in memory
+    // Encrypt private key and load it into the in-memory keyStorage map
     keyManager.storePrivateKey(userId, privateKey, password);
 
-    // FIX: Also persist the encrypted blob to MongoDB so it survives restarts
+    // Persist the encrypted blob to MongoDB so it survives server restarts
     const encryptedBlob = keyManager.keyStorage.get(`private_${userId}`);
     await userRepository.storeEncryptedPrivateKey(userId, encryptedBlob);
 
-    // Store public key and fingerprint in DB
+    // Store the public key and fingerprint in the users collection
     await userRepository.storePublicKey(userId, publicKey);
     await userRepository.updateUser(userId, { keyFingerprint: fingerprint });
 
@@ -3722,34 +4170,42 @@ class EncryptionService {
     console.log(`🔑 Key fingerprint: ${fingerprint}`);
   }
 
+  // ── Public API ──────────────────────────────────────────────────────────────
+
   /**
    * Initialize encryption keys on login.
    *
-   * FIX: Previously returned early when keys existed, leaving keyStorage empty
-   * after a server restart. Now always reloads the encrypted private key from
-   * MongoDB into the in-memory keyStorage map.
+   * Called every login so that the in-memory keyStorage map is always
+   * populated, even after a server restart that cleared it.
+   *
+   * Flow:
+   *   1. Check if the user already has a public key in MongoDB.
+   *   2a. Yes → reload the encrypted private key blob from MongoDB into
+   *       keyStorage so retrievePrivateKey() works without regenerating.
+   *   2b. No persisted blob (old account) → regenerate the key pair.
+   *   3. No keys at all → generate for the first time.
    */
   async initializeUserKeys(userId, password) {
     try {
       const existingPublicKey = await userRepository.getPublicKey(userId);
 
       if (existingPublicKey) {
-        // Keys exist in DB — reload encrypted private key blob into memory
+        // Keys already exist — reload the private key blob into memory
         const encryptedBlob = await userRepository.getEncryptedPrivateKey(userId);
 
         if (encryptedBlob) {
-          // Put the persisted blob back into keyStorage so retrievePrivateKey works
           keyManager.keyStorage.set(`private_${userId}`, encryptedBlob);
           console.log(`✅ Private key restored from DB for user ${userId}`);
         } else {
-          // No persisted private key (old account before this fix) — regenerate
+          // No blob persisted (pre-fix account) — regenerate and persist
           console.log('⚠️ No persisted private key found — regenerating key pair...');
           await this._generateAndStoreKeys(userId, password);
         }
+
         return true;
       }
 
-      // First time — generate and persist everything
+      // First time — generate everything from scratch
       await this._generateAndStoreKeys(userId, password);
       return true;
     } catch (error) {
@@ -3758,14 +4214,25 @@ class EncryptionService {
     }
   }
 
+  /**
+   * Return the stored public key for a user (used by others to encrypt
+   * messages destined for that user).
+   */
   async getUserPublicKey(userId) {
     return await userRepository.getPublicKey(userId);
   }
 
+  /**
+   * Return the key fingerprint for a user (used for out-of-band verification).
+   */
   async getUserFingerprint(userId) {
     return await userRepository.getKeyFingerprint(userId);
   }
 
+  /**
+   * Encrypt a plaintext message for a specific recipient.
+   * Fetches the recipient's public key from MongoDB.
+   */
   async encryptForRecipient(message, recipientUserId) {
     const recipientPublicKey = await this.getUserPublicKey(recipientUserId);
     if (!recipientPublicKey) {
@@ -3774,6 +4241,11 @@ class EncryptionService {
     return messageEncryption.encryptMessage(message, recipientPublicKey);
   }
 
+  /**
+   * Decrypt an encrypted bundle using a user's private key.
+   * The private key is retrieved from the in-memory keyStorage map — it must
+   * have been loaded there by initializeUserKeys() during login.
+   */
   async decryptMessage(encryptedBundle, userId, password) {
     const privateKey = keyManager.retrievePrivateKey(userId, password);
     if (!privateKey) {
@@ -3782,6 +4254,10 @@ class EncryptionService {
     return messageEncryption.decryptMessage(encryptedBundle, privateKey);
   }
 
+  /**
+   * Verify that a contact's key fingerprint matches what is stored in MongoDB.
+   * Used for out-of-band identity verification.
+   */
   async verifyKeyFingerprint(userId, expectedFingerprint) {
     const actualFingerprint = await this.getUserFingerprint(userId);
     return actualFingerprint === expectedFingerprint;
@@ -5395,9 +5871,23 @@ import keyManager from '../../crypto/keyManager.js';
 import messageEncryption from '../../crypto/messageEncryption.js';
 import userRepository from '../user/user.repository.js';
 
+// ── Init ──────────────────────────────────────────────────────────────────────
+
+/**
+ * POST /encryption/init
+ *
+ * Called immediately after login (with accessToken already set).
+ * Generates or restores the user's RSA key pair, then returns the
+ * public key, private key, and fingerprint to the client.
+ *
+ * NOTE: Returning the private key over the wire is only acceptable here
+ * because the terminal client has no local crypto capability and uses the
+ * server as a crypto proxy for this demo. In a production web/mobile client
+ * the private key would be generated on-device and never leave it.
+ */
 export const initEncryption = async (req, res) => {
   try {
-    const userId = req.user.id;
+    const userId   = req.user.id;
     const { password } = req.body;
 
     if (!password) {
@@ -5412,12 +5902,7 @@ export const initEncryption = async (req, res) => {
 
     const publicKey   = await encryptionService.getUserPublicKey(userId);
     const fingerprint = await encryptionService.getUserFingerprint(userId);
-
-    // Retrieve the decrypted private key from memory to send back to the client.
-    // NOTE: In a production system the private key would never leave the client.
-    // This is acceptable here because the terminal client has no local crypto
-    // capability and uses the server as a crypto proxy for this demo.
-    const privateKey = keyManager.retrievePrivateKey(userId, password);
+    const privateKey  = keyManager.retrievePrivateKey(userId, password);
 
     if (!privateKey) {
       return res.status(500).json({ error: 'Failed to retrieve private key after initialization' });
@@ -5436,6 +5921,16 @@ export const initEncryption = async (req, res) => {
   }
 };
 
+// ── Encrypt ───────────────────────────────────────────────────────────────────
+
+/**
+ * POST /encryption/encrypt
+ * Body: { message, recipientId }
+ *
+ * Encrypts a plaintext message with the recipient's public key.
+ * The client calls this once per recipient (and once more for itself
+ * to create the selfContent bundle for history decryption).
+ */
 export const encrypt = async (req, res) => {
   try {
     const { message, recipientId } = req.body;
@@ -5458,14 +5953,25 @@ export const encrypt = async (req, res) => {
   }
 };
 
+// ── Decrypt ───────────────────────────────────────────────────────────────────
+
+/**
+ * POST /encryption/decrypt
+ * Body: { encryptedBundle, password }
+ *
+ * Decrypts an encrypted bundle using the requesting user's private key.
+ * The password is required to unlock the private key from the in-memory
+ * keyStorage map (which was seeded from MongoDB during initEncryption).
+ *
+ * Called for:
+ *   - Incoming live messages from other users
+ *   - History messages (using the correct bundle — recipient copy or sender copy)
+ */
 export const decrypt = async (req, res) => {
   try {
     const { encryptedBundle, password } = req.body;
     const userId = req.user.id;
 
-    // FIX: password is now required — client must send it so we can retrieve
-    // the private key from the in-memory store (which was seeded from MongoDB
-    // during initEncryption).
     if (!password) {
       return res.status(400).json({ error: 'Password is required for decryption' });
     }
@@ -5474,7 +5980,7 @@ export const decrypt = async (req, res) => {
       return res.status(400).json({ error: 'encryptedBundle is required' });
     }
 
-    // retrievePrivateKey is synchronous — no await needed
+    // retrievePrivateKey is synchronous
     const privateKey = keyManager.retrievePrivateKey(userId, password);
 
     if (!privateKey) {
@@ -5486,7 +5992,9 @@ export const decrypt = async (req, res) => {
     const decrypted = messageEncryption.decryptMessage(encryptedBundle, privateKey);
 
     if (decrypted === null) {
-      return res.status(400).json({ error: 'Decryption failed — bundle may be corrupt or key mismatch' });
+      return res.status(400).json({
+        error: 'Decryption failed — bundle may be corrupt or encrypted for a different key'
+      });
     }
 
     res.json({ success: true, decrypted });
@@ -5496,13 +6004,22 @@ export const decrypt = async (req, res) => {
   }
 };
 
+// ── Fingerprint ───────────────────────────────────────────────────────────────
+
+/**
+ * GET /encryption/fingerprint
+ *
+ * Returns the current user's key fingerprint.
+ * Clients share this out-of-band to verify each other's identity.
+ */
 export const getFingerprint = async (req, res) => {
   try {
-    const userId     = req.user.id;
-    const fingerprint = await encryptionService.getUserFingerprint(userId);
+    const fingerprint = await encryptionService.getUserFingerprint(req.user.id);
 
     if (!fingerprint) {
-      return res.status(404).json({ error: 'No encryption keys found. Please initialize encryption first.' });
+      return res.status(404).json({
+        error: 'No encryption keys found. Please initialize encryption first.'
+      });
     }
 
     res.json({ success: true, fingerprint });
@@ -5512,6 +6029,15 @@ export const getFingerprint = async (req, res) => {
   }
 };
 
+// ── Verify ────────────────────────────────────────────────────────────────────
+
+/**
+ * POST /encryption/verify
+ * Body: { contactId, fingerprint }
+ *
+ * Checks whether the provided fingerprint matches what is stored in MongoDB
+ * for the given contact. Used for out-of-band identity verification.
+ */
 export const verify = async (req, res) => {
   try {
     const { contactId, fingerprint } = req.body;
@@ -5529,14 +6055,8 @@ export const verify = async (req, res) => {
   }
 };
 
-const encryptionController = {
-  initEncryption,
-  encrypt,
-  decrypt,
-  getFingerprint,
-  verify
-};
-
+// Default export for backward compatibility
+const encryptionController = { initEncryption, encrypt, decrypt, getFingerprint, verify };
 export default encryptionController;class Message
 {
   static validate(messageData)
@@ -5767,6 +6287,122 @@ class MessageRepository
       return messages;
     } catch (err) {
       console.error('Failed to get encrypted messages:', err);
+      return [];
+    }
+  }
+
+  // ─── ADD THESE METHODS to your existing MessageRepository class ───────────────
+//
+// Place them at the bottom of the class, before the closing brace.
+// Also add the text index to db.js createIndexes():
+//
+//   await this.db.collection('messages').createIndex(
+//     { content: 'text', senderName: 'text' },
+//     { name: 'messages_text_search' }
+//   );
+
+  /**
+   * Full-text search across messages.
+   *
+   * @param {string}  query       - The search term
+   * @param {object}  filters     - { chatId, chatType, sender, from, to, limit }
+   * @returns {Array} Matching messages sorted by relevance then date
+   */
+  async searchMessages(query, filters = {}) {
+    try {
+      const { chatId, chatType, sender, from, to, limit = 20 } = filters;
+
+      // Base filter — only search plain-text messages (not encrypted blobs)
+      const filter = {
+        isEncrypted: { $ne: true },
+        content:     { $ne: null }
+      };
+
+      // Scope to a specific chat if provided
+      if (chatId)   filter.chatId   = chatId;
+      if (chatType) filter.chatType = chatType;
+
+      // Filter by sender name (case-insensitive prefix match)
+      if (sender) filter.senderName = { $regex: sender, $options: 'i' };
+
+      // Date range filter
+      if (from || to) {
+        filter.createdAt = {};
+        if (from) filter.createdAt.$gte = new Date(from);
+        if (to)   filter.createdAt.$lte = new Date(to);
+      }
+
+      let results;
+
+      if (query && query.trim()) {
+        // Use MongoDB $text search for full-text matching with relevance scoring
+        filter.$text = { $search: query };
+
+        results = await this.getCollection()
+          .find(filter, { score: { $meta: 'textScore' } })
+          .sort({ score: { $meta: 'textScore' }, createdAt: -1 })
+          .limit(limit)
+          .toArray();
+      } else {
+        // No query text — just apply date/sender/chat filters
+        results = await this.getCollection()
+          .find(filter)
+          .sort({ createdAt: -1 })
+          .limit(limit)
+          .toArray();
+      }
+
+      return results;
+    } catch (err) {
+      console.error('❌ Search failed:', err);
+      return [];
+    }
+  }
+
+  /**
+   * Search by sender name only (no text index needed).
+   */
+  async searchBySender(senderName, filters = {}) {
+    return this.searchMessages('', { ...filters, sender: senderName });
+  }
+
+  /**
+   * Search within a date range only.
+   */
+  async searchByDateRange(from, to, filters = {}) {
+    return this.searchMessages('', { ...filters, from, to });
+  }
+
+  /**
+   * Return the N most recent messages matching a query — used for
+   * autocomplete / search suggestions.
+   */
+  async getSearchSuggestions(partialQuery, chatId = null, limit = 5) {
+    try {
+      const filter = {
+        isEncrypted: { $ne: true },
+        content:     { $regex: partialQuery, $options: 'i' }
+      };
+      if (chatId) filter.chatId = chatId;
+
+      const results = await this.getCollection()
+        .find(filter)
+        .sort({ createdAt: -1 })
+        .limit(limit)
+        .project({ content: 1, senderName: 1, createdAt: 1, chatId: 1, chatType: 1 })
+        .toArray();
+
+      // Return unique content snippets
+      const seen = new Set();
+      return results
+        .filter(r => r.content && !seen.has(r.content) && seen.add(r.content))
+        .map(r => ({
+          text:   r.content.length > 60 ? r.content.substring(0, 60) + '…' : r.content,
+          sender: r.senderName,
+          date:   new Date(r.createdAt).toLocaleDateString()
+        }));
+    } catch (err) {
+      console.error('❌ Suggestions failed:', err);
       return [];
     }
   }
@@ -7378,354 +8014,365 @@ import User from './user.model.js';
 import { ObjectId } from 'mongodb';
 
 class UserRepository {
-    constructor() {
-        this.getCollection = () => {
-            if (!db.db) {
-                console.error('❌ Database not connected in UserRepository');
-                throw new Error('Database not connected');
+
+  constructor() {
+    this.getCollection = () => {
+      if (!db.db) {
+        console.error('❌ Database not connected in UserRepository');
+        throw new Error('Database not connected');
+      }
+      return db.db.collection('users');
+    };
+  }
+
+  // ── Core CRUD ───────────────────────────────────────────────────────────────
+
+  async createUser(userData) {
+    try {
+      if (!userData.username || typeof userData.username !== 'string') {
+        throw new Error('Invalid username');
+      }
+
+      const trimmedUsername = userData.username.trim();
+
+      if (trimmedUsername.length < 3) throw new Error('Username must be at least 3 characters');
+      if (trimmedUsername === 'undefined' || trimmedUsername === 'null') throw new Error('Invalid username');
+
+      console.log('📝 Creating user in repository:', trimmedUsername);
+
+      User.validate({ ...userData, username: trimmedUsername });
+
+      const hashedPassword = await bcrypt.hash(userData.password, 10);
+
+      const user = {
+        username:  trimmedUsername,
+        password:  hashedPassword,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        isActive:  true
+      };
+
+      const collection = this.getCollection();
+
+      const existingUser = await collection.findOne({ username: trimmedUsername });
+      if (existingUser) {
+        console.log('❌ User already exists:', trimmedUsername);
+        throw new Error('Username already exists');
+      }
+
+      console.log('Inserting user into database...');
+      const result = await collection.insertOne(user);
+      console.log('✅ User inserted with ID:', result.insertedId);
+
+      return { _id: result.insertedId, username: user.username, createdAt: user.createdAt };
+    } catch (err) {
+      console.error('❌ Repository error in createUser:', err.message);
+      if (err.code === 11000) throw new Error('Username already exists');
+      throw err;
+    }
+  }
+
+  async findByUsername(username) {
+    try {
+      if (!username || typeof username !== 'string') {
+        console.log('❌ Invalid username provided');
+        return null;
+      }
+
+      const trimmedUsername = username.trim();
+      console.log('🔍 Finding user by username:', trimmedUsername);
+
+      const user = await this.getCollection().findOne({ username: trimmedUsername });
+
+      if (user) console.log('✅ User found:', user.username);
+      else      console.log('❌ User not found:', trimmedUsername);
+
+      return user;
+    } catch (err) {
+      console.error('❌ Database error in findByUsername:', err.message);
+      throw new Error('Failed to find user');
+    }
+  }
+
+  async findById(id) {
+    try {
+      console.log('🔍 Finding user by ID:', id);
+
+      const user = await this.getCollection().findOne({ _id: new ObjectId(id) });
+
+      if (user) console.log('✅ User found by ID:', user.username);
+      else      console.log('❌ User not found by ID:', id);
+
+      return user;
+    } catch (err) {
+      console.error('❌ Database error in findById:', err.message);
+      throw new Error('Failed to find user by ID');
+    }
+  }
+
+  async updateUser(id, updates) {
+    try {
+      console.log('📝 Updating user:', id);
+
+      const result = await this.getCollection().updateOne(
+        { _id: new ObjectId(id) },
+        { $set: { ...updates, updatedAt: new Date() } }
+      );
+
+      console.log('✅ User updated successfully');
+      return result.modifiedCount > 0;
+    } catch (err) {
+      console.error('❌ Database error in updateUser:', err);
+      throw new Error('Failed to update user');
+    }
+  }
+
+  async deleteUser(id) {
+    try {
+      console.log('🗑️ Deleting user:', id);
+
+      const result = await this.getCollection().deleteOne({ _id: new ObjectId(id) });
+
+      console.log('✅ User deleted successfully');
+      return result.deletedCount > 0;
+    } catch (err) {
+      console.error('❌ Database error in deleteUser:', err);
+      throw new Error('Failed to delete user');
+    }
+  }
+
+  /**
+   * Return all users with passwords and encrypted private keys stripped out.
+   * Used by GET /users to populate the personal chat contact list.
+   */
+  async getAllUsers() {
+    try {
+      console.log('📋 Getting all users');
+
+      const users = await this.getCollection()
+        .find({}, { projection: { password: 0, encryptedPrivateKey: 0 } })
+        .toArray();
+
+      console.log(`✅ Found ${users.length} users`);
+      return users;
+    } catch (err) {
+      console.error('❌ Database error in getAllUsers:', err);
+      throw new Error('Failed to get users');
+    }
+  }
+
+  // ── Device tracking ─────────────────────────────────────────────────────────
+
+  /**
+   * Add a new device fingerprint to the user's knownDevices array.
+   * Called on first login from a new device.
+   */
+  async addKnownDevice(userId, deviceData) {
+    try {
+      console.log('📱 Adding known device for user:', userId);
+
+      const result = await this.getCollection().updateOne(
+        { _id: new ObjectId(userId) },
+        {
+          $push: {
+            knownDevices: {
+              fingerprint: deviceData.fingerprint,
+              deviceInfo:  deviceData.deviceInfo,
+              firstSeen:   new Date(),
+              lastSeen:    new Date(),
+              visitCount:  1,
+              isTrusted:   false,
+              locations: [{
+                ip:        deviceData.location.ip,
+                city:      deviceData.location.city,
+                country:   deviceData.location.country,
+                timestamp: new Date()
+              }]
             }
-            return db.db.collection('users');
-        };
-    }
+          }
+        }
+      );
 
-    async createUser(userData) {
-        try {
-            if (!userData.username || typeof userData.username !== 'string') {
-                throw new Error('Invalid username');
+      console.log(`✅ Added known device, modified: ${result.modifiedCount > 0}`);
+      return result.modifiedCount > 0;
+    } catch (error) {
+      console.error('Error adding known device:', error);
+      throw error;
+    }
+  }
+
+  /**
+   * Update the lastSeen timestamp, increment visitCount, and append the
+   * current location for a known device.
+   */
+  async updateKnownDevice(userId, fingerprint, updateData) {
+    try {
+      console.log('📱 Updating known device for user:', userId);
+
+      const result = await this.getCollection().updateOne(
+        { _id: new ObjectId(userId), 'knownDevices.fingerprint': fingerprint },
+        {
+          $set:  { 'knownDevices.$.lastSeen': new Date() },
+          $inc:  { 'knownDevices.$.visitCount': 1 },
+          $push: {
+            'knownDevices.$.locations': {
+              ip:        updateData.location.ip,
+              city:      updateData.location.city,
+              country:   updateData.location.country,
+              timestamp: new Date()
             }
-
-            const trimmedUsername = userData.username.trim();
-
-            if (trimmedUsername.length < 3) {
-                throw new Error('Username must be at least 3 characters');
-            }
-
-            if (trimmedUsername === 'undefined' || trimmedUsername === 'null') {
-                throw new Error('Invalid username');
-            }
-
-            console.log('📝 Creating user in repository:', trimmedUsername);
-
-            User.validate({ ...userData, username: trimmedUsername });
-
-            const hashedPassword = await bcrypt.hash(userData.password, 10);
-
-            const user = {
-                username: trimmedUsername,
-                password: hashedPassword,
-                createdAt: new Date(),
-                updatedAt: new Date(),
-                isActive: true
-            };
-
-            const collection = this.getCollection();
-
-            const existingUser = await collection.findOne({ username: trimmedUsername });
-
-            if (existingUser) {
-                console.log('❌ User already exists:', trimmedUsername);
-                throw new Error('Username already exists');
-            }
-
-            console.log('Inserting user into database...');
-            const result = await collection.insertOne(user);
-            console.log('✅ User inserted with ID:', result.insertedId);
-
-            return {
-                _id: result.insertedId,
-                username: user.username,
-                createdAt: user.createdAt
-            };
-        } catch (err) {
-            console.error('❌ Repository error in createUser:', err.message);
-            if (err.code === 11000) {
-                throw new Error('Username already exists');
-            }
-            throw err;
+          }
         }
+      );
+
+      console.log(`✅ Updated known device, modified: ${result.modifiedCount > 0}`);
+      return result.modifiedCount > 0;
+    } catch (error) {
+      console.error('Error updating known device:', error);
+      throw error;
     }
+  }
 
-    async findByUsername(username) {
-        try {
-            if (!username || typeof username !== 'string') {
-                console.log('❌ Invalid username provided');
-                return null;
-            }
+  /**
+   * Return all known devices for a user (without sensitive fields).
+   */
+  async getKnownDevices(userId) {
+    try {
+      console.log('📱 Getting known devices for user:', userId);
 
-            const trimmedUsername = username.trim();
-            console.log('🔍 Finding user by username:', trimmedUsername);
+      const user = await this.getCollection().findOne(
+        { _id: new ObjectId(userId) },
+        { projection: { knownDevices: 1 } }
+      );
 
-            const collection = this.getCollection();
-            const user = await collection.findOne({ username: trimmedUsername });
+      return user?.knownDevices || [];
+    } catch (error) {
+      console.error('Error getting known devices:', error);
+      return [];
+    }
+  }
 
-            if (user) {
-                console.log('✅ User found:', user.username);
-            } else {
-                console.log('❌ User not found:', trimmedUsername);
-            }
+  /**
+   * Mark a specific device fingerprint as trusted for a user.
+   */
+  async trustDevice(userId, fingerprint) {
+    try {
+      console.log('🔐 Trusting device for user:', userId);
 
-            return user;
-        } catch (err) {
-            console.error('❌ Database error in findByUsername:', err.message);
-            throw new Error('Failed to find user');
+      const result = await this.getCollection().updateOne(
+        { _id: new ObjectId(userId), 'knownDevices.fingerprint': fingerprint },
+        {
+          $set: {
+            'knownDevices.$.isTrusted':  true,
+            'knownDevices.$.trustedAt': new Date()
+          }
         }
+      );
+
+      console.log(`✅ Trusted device, modified: ${result.modifiedCount > 0}`);
+      return result.modifiedCount > 0;
+    } catch (error) {
+      console.error('Error trusting device:', error);
+      throw error;
     }
+  }
 
-    async findById(id) {
-        try {
-            console.log('🔍 Finding user by ID:', id);
+  // ── Encryption key management ────────────────────────────────────────────────
 
-            const collection = this.getCollection();
-            const user = await collection.findOne({ _id: new ObjectId(id) });
-
-            if (user) {
-                console.log('✅ User found by ID:', user.username);
-            } else {
-                console.log('❌ User not found by ID:', id);
-            }
-
-            return user;
-        } catch (err) {
-            console.error('❌ Database error in findById:', err.message);
-            throw new Error('Failed to find user by ID');
-        }
+  /**
+   * Store a user's RSA public key in MongoDB.
+   * Called during key generation (first login) and key regeneration.
+   */
+  async storePublicKey(userId, publicKey) {
+    try {
+      const result = await this.getCollection().updateOne(
+        { _id: new ObjectId(userId) },
+        { $set: { publicKey, keyUpdatedAt: new Date() } }
+      );
+      return result.modifiedCount > 0;
+    } catch (error) {
+      console.error('Error storing public key:', error);
+      return false;
     }
+  }
 
-    async updateUser(id, updates) {
-        try {
-            console.log('📝 Updating user:', id);
-
-            const collection = this.getCollection();
-            const result = await collection.updateOne(
-                { _id: new ObjectId(id) },
-                { $set: { ...updates, updatedAt: new Date() } }
-            );
-
-            console.log('✅ User updated successfully');
-            return result.modifiedCount > 0;
-        } catch (err) {
-            console.error('❌ Database error in updateUser:', err);
-            throw new Error('Failed to update user');
-        }
+  /**
+   * Retrieve a user's RSA public key.
+   * Called by the encryption endpoint and by the public-key lookup route.
+   */
+  async getPublicKey(userId) {
+    try {
+      const user = await this.getCollection().findOne(
+        { _id: new ObjectId(userId) },
+        { projection: { publicKey: 1 } }
+      );
+      return user?.publicKey || null;
+    } catch (error) {
+      console.error('Error getting public key:', error);
+      return null;
     }
+  }
 
-    async deleteUser(id) {
-        try {
-            console.log('🗑️ Deleting user:', id);
-
-            const collection = this.getCollection();
-            const result = await collection.deleteOne({ _id: new ObjectId(id) });
-
-            console.log('✅ User deleted successfully');
-            return result.deletedCount > 0;
-        } catch (err) {
-            console.error('❌ Database error in deleteUser:', err);
-            throw new Error('Failed to delete user');
-        }
+  /**
+   * Retrieve the key fingerprint for a user.
+   * Used for out-of-band identity verification.
+   */
+  async getKeyFingerprint(userId) {
+    try {
+      const user = await this.getCollection().findOne(
+        { _id: new ObjectId(userId) },
+        { projection: { keyFingerprint: 1 } }
+      );
+      return user?.keyFingerprint || null;
+    } catch (error) {
+      console.error('Error getting key fingerprint:', error);
+      return null;
     }
+  }
 
-    async getAllUsers() {
-        try {
-            console.log('📋 Getting all users');
-
-            const collection = this.getCollection();
-            const users = await collection
-                .find({}, { projection: { password: 0, encryptedPrivateKey: 0 } })
-                .toArray();
-
-            console.log(`✅ Found ${users.length} users`);
-            return users;
-        } catch (err) {
-            console.error('❌ Database error in getAllUsers:', err);
-            throw new Error('Failed to get users');
-        }
+  /**
+   * Persist the AES-256-GCM encrypted private key blob to MongoDB.
+   *
+   * The blob is produced by KeyManager.encryptWithPassword — it contains
+   * the RSA private key encrypted with the user's login password.  The server
+   * never holds a plaintext private key at rest.
+   *
+   * This is needed so that after a server restart (which clears the in-memory
+   * keyStorage Map) the key can be reloaded without forcing key regeneration.
+   */
+  async storeEncryptedPrivateKey(userId, encryptedBlob) {
+    try {
+      const result = await this.getCollection().updateOne(
+        { _id: new ObjectId(userId) },
+        { $set: { encryptedPrivateKey: encryptedBlob, keyUpdatedAt: new Date() } }
+      );
+      console.log(`✅ Encrypted private key persisted for user ${userId}`);
+      return result.modifiedCount > 0;
+    } catch (error) {
+      console.error('Error storing encrypted private key:', error);
+      return false;
     }
+  }
 
-    // ── Device tracking ───────────────────────────────────────────────────────
-
-    async addKnownDevice(userId, deviceData) {
-        try {
-            console.log('📱 Adding known device for user:', userId);
-
-            const result = await this.getCollection().updateOne(
-                { _id: new ObjectId(userId) },
-                {
-                    $push: {
-                        knownDevices: {
-                            fingerprint: deviceData.fingerprint,
-                            deviceInfo: deviceData.deviceInfo,
-                            firstSeen: new Date(),
-                            lastSeen: new Date(),
-                            visitCount: 1,
-                            isTrusted: false,
-                            locations: [{
-                                ip: deviceData.location.ip,
-                                city: deviceData.location.city,
-                                country: deviceData.location.country,
-                                timestamp: new Date()
-                            }]
-                        }
-                    }
-                }
-            );
-
-            console.log(`✅ Added known device, modified: ${result.modifiedCount > 0}`);
-            return result.modifiedCount > 0;
-        } catch (error) {
-            console.error('Error adding known device:', error);
-            throw error;
-        }
+  /**
+   * Retrieve the persisted encrypted private key blob from MongoDB.
+   *
+   * EncryptionService calls this on every login to reload the blob into the
+   * in-memory keyStorage Map, making the key available for decrypt operations
+   * without needing to regenerate the RSA key pair.
+   */
+  async getEncryptedPrivateKey(userId) {
+    try {
+      const user = await this.getCollection().findOne(
+        { _id: new ObjectId(userId) },
+        { projection: { encryptedPrivateKey: 1 } }
+      );
+      return user?.encryptedPrivateKey || null;
+    } catch (error) {
+      console.error('Error getting encrypted private key:', error);
+      return null;
     }
-
-    async updateKnownDevice(userId, fingerprint, updateData) {
-        try {
-            console.log('📱 Updating known device for user:', userId);
-
-            const result = await this.getCollection().updateOne(
-                {
-                    _id: new ObjectId(userId),
-                    'knownDevices.fingerprint': fingerprint
-                },
-                {
-                    $set:  { 'knownDevices.$.lastSeen': new Date() },
-                    $inc:  { 'knownDevices.$.visitCount': 1 },
-                    $push: {
-                        'knownDevices.$.locations': {
-                            ip: updateData.location.ip,
-                            city: updateData.location.city,
-                            country: updateData.location.country,
-                            timestamp: new Date()
-                        }
-                    }
-                }
-            );
-
-            console.log(`✅ Updated known device, modified: ${result.modifiedCount > 0}`);
-            return result.modifiedCount > 0;
-        } catch (error) {
-            console.error('Error updating known device:', error);
-            throw error;
-        }
-    }
-
-    async getKnownDevices(userId) {
-        try {
-            console.log('📱 Getting known devices for user:', userId);
-
-            const user = await this.getCollection().findOne(
-                { _id: new ObjectId(userId) },
-                { projection: { knownDevices: 1 } }
-            );
-
-            return user?.knownDevices || [];
-        } catch (error) {
-            console.error('Error getting known devices:', error);
-            return [];
-        }
-    }
-
-    async trustDevice(userId, fingerprint) {
-        try {
-            console.log('🔐 Trusting device for user:', userId);
-
-            const result = await this.getCollection().updateOne(
-                {
-                    _id: new ObjectId(userId),
-                    'knownDevices.fingerprint': fingerprint
-                },
-                {
-                    $set: {
-                        'knownDevices.$.isTrusted': true,
-                        'knownDevices.$.trustedAt': new Date()
-                    }
-                }
-            );
-
-            console.log(`✅ Trusted device, modified: ${result.modifiedCount > 0}`);
-            return result.modifiedCount > 0;
-        } catch (error) {
-            console.error('Error trusting device:', error);
-            throw error;
-        }
-    }
-
-    // ── Encryption key management ─────────────────────────────────────────────
-
-    async storePublicKey(userId, publicKey) {
-        try {
-            const result = await this.getCollection().updateOne(
-                { _id: new ObjectId(userId) },
-                { $set: { publicKey, keyUpdatedAt: new Date() } }
-            );
-            return result.modifiedCount > 0;
-        } catch (error) {
-            console.error('Error storing public key:', error);
-            return false;
-        }
-    }
-
-    async getPublicKey(userId) {
-        try {
-            const user = await this.getCollection().findOne(
-                { _id: new ObjectId(userId) },
-                { projection: { publicKey: 1 } }
-            );
-            return user?.publicKey || null;
-        } catch (error) {
-            console.error('Error getting public key:', error);
-            return null;
-        }
-    }
-
-    async getKeyFingerprint(userId) {
-        try {
-            const user = await this.getCollection().findOne(
-                { _id: new ObjectId(userId) },
-                { projection: { keyFingerprint: 1 } }
-            );
-            return user?.keyFingerprint || null;
-        } catch (error) {
-            console.error('Error getting key fingerprint:', error);
-            return null;
-        }
-    }
-
-    /**
-     * FIX: Persist the AES-encrypted private key blob to MongoDB so it survives
-     * server restarts.  The blob is already encrypted with the user's password
-     * by KeyManager.encryptWithPassword — we never store a plaintext private key.
-     */
-    async storeEncryptedPrivateKey(userId, encryptedBlob) {
-        try {
-            const result = await this.getCollection().updateOne(
-                { _id: new ObjectId(userId) },
-                { $set: { encryptedPrivateKey: encryptedBlob, keyUpdatedAt: new Date() } }
-            );
-            console.log(`✅ Encrypted private key persisted for user ${userId}`);
-            return result.modifiedCount > 0;
-        } catch (error) {
-            console.error('Error storing encrypted private key:', error);
-            return false;
-        }
-    }
-
-    /**
-     * FIX: Retrieve the persisted encrypted private key blob from MongoDB so
-     * EncryptionService can reload it into the in-memory keyStorage map after
-     * a server restart.
-     */
-    async getEncryptedPrivateKey(userId) {
-        try {
-            const user = await this.getCollection().findOne(
-                { _id: new ObjectId(userId) },
-                { projection: { encryptedPrivateKey: 1 } }
-            );
-            return user?.encryptedPrivateKey || null;
-        } catch (error) {
-            console.error('Error getting encrypted private key:', error);
-            return null;
-        }
-    }
+  }
 }
 
 export default new UserRepository();

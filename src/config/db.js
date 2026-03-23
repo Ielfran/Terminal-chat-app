@@ -10,16 +10,14 @@ class ChatDatabase
     this.db = null;
     this.connectionPromise = null;
   }
-  
+
   async connect()
   {
-    // If already connected, return existing connection
     if (this.db) {
       console.log('📊 Using existing database connection');
       return this.db;
     }
 
-    // If connection is in progress, wait for it
     if (this.connectionPromise) {
       console.log('⏳ Waiting for existing connection attempt...');
       return this.connectionPromise;
@@ -31,28 +29,27 @@ class ChatDatabase
 
   async _connect()
   {
-    try{
+    try {
       console.log('🔄 Attempting to connect to MongoDB...');
-      
+
       this.client = new MongoClient(this.uri, {
         connectTimeoutMS: 10000,
         serverSelectionTimeoutMS: 10000
       });
-      
+
       await this.client.connect();
       console.log('✅ MongoDB client connected');
-      
+
       this.db = this.client.db('chat_socket');
       console.log('✅ Database selected: chat_socket');
-      
-      // Create indexes
+
       await this.createIndexes();
-      
+
       console.log('✅ Database connection fully established');
       console.log(`📊 Database state: ${!!this.db}`);
-      
+
       return this.db;
-    } catch (error){
+    } catch (error) {
       console.error('❌ MongoDB connection error:', error);
       this.connectionPromise = null;
       throw error;
@@ -63,43 +60,57 @@ class ChatDatabase
   {
     try {
       console.log('🔧 Creating indexes...');
-      
+
+      // Message indexes
       await this.db.collection('messages').createIndex({ chatId: 1, chatType: 1, createdAt: -1 });
       await this.db.collection('messages').createIndex({ roomId: 1, createdAt: -1 });
+
+      // Full-text search index — covers content and senderName.
+      // MongoDB only allows one $text index per collection.
+      // Encrypted messages have content: null so they are naturally excluded.
+      await this.db.collection('messages').createIndex(
+        { content: 'text', senderName: 'text' },
+        { name: 'messages_text_search', default_language: 'english' }
+      );
+
+      // Session indexes
       await this.db.collection('sessions').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
       await this.db.collection('sessions').createIndex({ userId: 1, isActive: 1 });
       await this.db.collection('sessions').createIndex({ accessToken: 1 }, { unique: true });
       await this.db.collection('sessions').createIndex({ refreshToken: 1 }, { unique: true, sparse: true });
-      
+
       console.log('✅ Indexes created successfully');
     } catch (error) {
-      console.error('❌ Error creating indexes:', error);
+      // Index already exists errors (code 85/86) are harmless on restart
+      if (error.code === 85 || error.code === 86) {
+        console.log('ℹ️  Indexes already exist — skipping');
+      } else {
+        console.error('❌ Error creating indexes:', error);
+      }
     }
   }
 
-  // Add method to check connection
   isConnected()
   {
     return !!this.db && !!this.client;
   }
 
-  // Add method to get connection status
   getStatus()
   {
     return {
-      isConnected: !!this.db,
-      hasClient: !!this.client,
+      isConnected:  !!this.db,
+      hasClient:    !!this.client,
       databaseName: this.db?.databaseName,
-      timestamp: new Date().toISOString()
+      timestamp:    new Date().toISOString()
     };
   }
 
   async close()
   {
-    if (this.client){
+    if (this.client) {
       await this.client.close();
-      this.client = null;
-      this.db = null;
+      this.client            = null;
+      this.db                = null;
       this.connectionPromise = null;
       console.log('👋 Disconnected from MongoDB');
     }

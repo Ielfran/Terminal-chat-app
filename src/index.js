@@ -9,35 +9,24 @@ axios.defaults.headers.common['User-Agent'] = 'Mozilla/5.0 (Windows NT 10.0; Win
 
 // ── State ─────────────────────────────────────────────────────────────────────
 
-let token        = null;   // legacy 24-hour token (backward compat)
-let accessToken  = null;   // 15-minute access token
-let refreshToken = null;   // 7-day refresh token
+let token        = null;
+let accessToken  = null;
+let refreshToken = null;
 let sessionId    = null;
 let currentUser  = null;
 let socket       = null;
 let currentRoom  = 'general';
-
-// FIX: currentChat now carries a recipientId field for personal chats so we
-// always encrypt for the right person, not for the canonical room ID.
-//
-//   currentChat.id          = canonical room ID  (sorted pair for personal)
-//   currentChat.recipientId = the OTHER user's ID (used for public-key lookup)
-//   currentChat.type        = 'personal' | 'group' | 'room'
 let currentChat  = { id: 'general', type: 'room', recipientId: null };
-
-let inChat          = false;
+let inChat       = false;
 let refreshInterval = null;
 
-// For personal chats: true only when the other person is also in the room.
-// Sending is blocked while false so messages are never lost into the void.
 let recipientOnline = false;
+let onlineUserIds   = new Set();
 
-// Encryption state — kept in memory for the lifetime of the login session
 let userPrivateKey = null;
 let userPublicKey  = null;
-let userPassword   = null;   // retained for every decrypt call
+let userPassword   = null;
 
-// Contact list populated from GET /users after login
 let availablePersonalChats = [];
 
 const availableGroups = [
@@ -46,7 +35,7 @@ const availableGroups = [
   { id: 'group3', name: 'Gaming',    code: 'GAME789' }
 ];
 
-// ── Helpers ───────────────────────────────────────────────────────────────────
+// ── Display helpers ───────────────────────────────────────────────────────────
 
 const colors = {
   reset:   '\x1b[0m',
@@ -69,26 +58,14 @@ const getAlertIcon = (type) => ({
   SUSPICIOUS_ACTIVITY:  '⚠️'
 }[type] || '🔔');
 
-const getSeverityColor = (severity) => ({
+const getSeverityColor = (s) => ({
   CRITICAL: colors.red,
   HIGH:     colors.magenta,
   MEDIUM:   colors.cyan,
   LOW:      colors.green
-}[severity] || colors.yellow);
+}[s] || colors.yellow);
 
-/**
- * FIX: Compute a stable, sorted canonical room ID for a personal chat between
- * two users.  Sorting ensures both sides compute the same ID regardless of
- * who initiates the chat, giving each pair a unique private room.
- *
- * Example:
- *   opop (69bfc8...) ↔ rame (69ba5b...) → "69ba5b..._69bfc8..."
- *   nmnm (69bd33...) ↔ rame (69ba5b...) → "69ba5b..._69bd33..."
- *
- * These are different strings → different Socket.IO rooms → nmnm can never
- * see opop's messages to rame.
- */
-const personalChatId = (myId, theirId) => [myId, theirId].sort().join('_');
+const personalChatId = (a, b) => [a, b].sort().join('_');
 
 const checkServerHealth = async () => {
   try { return (await axios.get(`${BASE_URL}/health`)).data.status === 'ok'; }
@@ -96,14 +73,14 @@ const checkServerHealth = async () => {
 };
 
 const printMessage = (msg) => {
-  const currentInput = rl.line;
+  const cur = rl.line;
   readline.cursorTo(process.stdout, 0);
   readline.clearLine(process.stdout, 0);
   console.log(msg);
   if (currentUser && inChat) {
     rl.setPrompt(`${currentUser.username}@${currentRoom}${currentChat.type === 'personal' ? ' 🔒' : ''}> `);
     rl.prompt();
-    if (currentInput) rl.write(currentInput);
+    if (cur) rl.write(cur);
   }
 };
 
@@ -111,11 +88,8 @@ const printMessage = (msg) => {
 
 const initEncryption = async (password) => {
   try {
-    const r = await axios.post(
-      `${BASE_URL}/encryption/init`,
-      { password },
-      { headers: { Authorization: `Bearer ${accessToken}` } }
-    );
+    const r = await axios.post(`${BASE_URL}/encryption/init`, { password },
+      { headers: { Authorization: `Bearer ${accessToken}` } });
     userPublicKey  = r.data.publicKey;
     userPrivateKey = r.data.privateKey;
     console.log('🔐 Encryption initialized');
@@ -130,11 +104,9 @@ const initEncryption = async (password) => {
 
 const encryptMessage = async (message, recipientId) => {
   try {
-    const r = await axios.post(
-      `${BASE_URL}/encryption/encrypt`,
+    const r = await axios.post(`${BASE_URL}/encryption/encrypt`,
       { message, recipientId },
-      { headers: { Authorization: `Bearer ${accessToken}` } }
-    );
+      { headers: { Authorization: `Bearer ${accessToken}` } });
     return r.data.encryptedBundle;
   } catch (err) {
     console.log('❌ Failed to encrypt:', err.response?.data?.error || err.message);
@@ -144,24 +116,18 @@ const encryptMessage = async (message, recipientId) => {
 
 const decryptMessage = async (encryptedBundle) => {
   try {
-    const r = await axios.post(
-      `${BASE_URL}/encryption/decrypt`,
+    const r = await axios.post(`${BASE_URL}/encryption/decrypt`,
       { encryptedBundle, password: userPassword },
-      { headers: { Authorization: `Bearer ${accessToken}` } }
-    );
+      { headers: { Authorization: `Bearer ${accessToken}` } });
     return r.data.decrypted;
-  } catch {
-    return null;
-  }
+  } catch { return null; }
 };
 
 const verifyContact = async (contactId, fingerprint) => {
   try {
-    const r = await axios.post(
-      `${BASE_URL}/encryption/verify`,
+    const r = await axios.post(`${BASE_URL}/encryption/verify`,
       { contactId, fingerprint },
-      { headers: { Authorization: `Bearer ${accessToken}` } }
-    );
+      { headers: { Authorization: `Bearer ${accessToken}` } });
     console.log(r.data.verified
       ? `✅ Verified: ${contactId}'s key fingerprint matches`
       : `⚠️ Warning: ${contactId}'s key fingerprint does NOT match!`);
@@ -174,10 +140,8 @@ const verifyContact = async (contactId, fingerprint) => {
 
 const showMyFingerprint = async () => {
   try {
-    const r = await axios.get(
-      `${BASE_URL}/encryption/fingerprint`,
-      { headers: { Authorization: `Bearer ${accessToken}` } }
-    );
+    const r = await axios.get(`${BASE_URL}/encryption/fingerprint`,
+      { headers: { Authorization: `Bearer ${accessToken}` } });
     console.log('\n🔑 YOUR ENCRYPTION KEY FINGERPRINT');
     console.log('━'.repeat(40));
     console.log(r.data.fingerprint);
@@ -187,14 +151,237 @@ const showMyFingerprint = async () => {
   }
 };
 
+// ── Search ────────────────────────────────────────────────────────────────────
+//
+// Two-path strategy:
+//
+//   personal chats  → GET /chat/:chatId/messages   (returns encrypted bundles)
+//                     decrypt each bundle client-side
+//                     filter by search term in memory
+//
+//   room / group    → GET /search  (server-side MongoDB $text search)
+//
+// This means /search always works for personal chats even though the server
+// never stores plaintext for those messages.
+//
+// Usage:
+//   /search <term>
+//   /search <term> --here            (current chat only)
+//   /search --sender rame
+//   /search --from 2026-03-20
+//   /search --to   2026-03-22
+//   /search <term> --type room|group
+//   /search <term> --limit 10
+//   /search --help
+
+const searchMessages = async (args) => {
+  if (!accessToken) { console.log('❌ You need to login first'); return; }
+
+  if (!args.length || (args.length === 1 && args[0] === '--help')) {
+    console.log('\n📋 SEARCH USAGE');
+    console.log('━'.repeat(55));
+    console.log('  /search <term>                     full-text search');
+    console.log('  /search <term> --here              current chat only');
+    console.log('  /search <term> --sender <name>     filter by sender');
+    console.log('  /search <term> --from YYYY-MM-DD   from date');
+    console.log('  /search <term> --to   YYYY-MM-DD   to date');
+    console.log('  /search <term> --type room|group   by chat type');
+    console.log('  /search <term> --limit N           max results');
+    console.log('\n  Personal chats are decrypted locally — all messages searchable.');
+    console.log('  Room / group chats use server-side full-text index.');
+    console.log('━'.repeat(55) + '\n');
+    return;
+  }
+
+  // ── Parse args ──────────────────────────────────────────────────────────────
+  const flags = {};
+  const terms = [];
+  let i = 0;
+  while (i < args.length) {
+    if (args[i].startsWith('--')) {
+      const key = args[i].slice(2);
+      const val = args[i + 1] && !args[i + 1].startsWith('--') ? args[i + 1] : null;
+      flags[key] = val ?? true;
+      i += val ? 2 : 1;
+    } else {
+      terms.push(args[i]);
+      i++;
+    }
+  }
+
+  const query   = terms.join(' ');
+  const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  // Determine the effective chat context when --here is used
+  const hereChat = (flags.here && inChat && currentChat.id !== 'general') ? currentChat : null;
+
+  // Determine which path to take:
+  //   - if --here inside a personal chat  → client-side
+  //   - if --type personal                → client-side (but need chatId too; warn user)
+  //   - otherwise                         → server-side
+  const isPersonalSearch =
+    (hereChat && hereChat.type === 'personal') ||
+    flags.type === 'personal';
+
+  // ── PATH A: client-side decryption search (personal chats) ──────────────────
+  if (isPersonalSearch) {
+    if (!hereChat) {
+      console.log('❌ Client-side personal search requires --here (open the personal chat first).');
+      console.log('   Navigate into a personal chat, then run /search <term> --here');
+      return;
+    }
+
+    console.log(`\n🔍 Searching personal chat locally (decrypting messages)...`);
+
+    try {
+      const params = new URLSearchParams({ chatType: 'personal' });
+      if (flags.from) params.set('from', flags.from);
+      if (flags.to)   params.set('to',   flags.to);
+      if (flags.limit) params.set('limit', Math.min(parseInt(flags.limit) || 500, 1000));
+
+      const r = await axios.get(
+        `${BASE_URL}/chat/${hereChat.id}/messages?${params.toString()}`,
+        { headers: { Authorization: `Bearer ${accessToken}` } }
+      );
+
+      const rawMessages = r.data.messages || [];
+      const myId        = currentUser.id.toString();
+
+      console.log(`   Decrypting ${rawMessages.length} messages...`);
+
+      const results = [];
+
+      for (const msg of rawMessages) {
+        // Skip if sender filter is set and doesn't match
+        if (flags.sender &&
+            !msg.senderName.toLowerCase().includes(flags.sender.toLowerCase())) continue;
+
+        let plaintext = null;
+
+        if (msg.isEncrypted) {
+          const isMine   = msg.senderId === myId;
+          const rawBundle = isMine ? msg.encryptedContentForSender : msg.encryptedContent;
+
+          if (rawBundle) {
+            try {
+              const bundle = typeof rawBundle === 'string' ? JSON.parse(rawBundle) : rawBundle;
+              plaintext    = await decryptMessage(bundle);
+            } catch { /* bundle parse error — skip */ }
+          }
+        } else {
+          plaintext = msg.content;
+        }
+
+        if (!plaintext) continue;
+
+        // Apply text filter
+        if (query && !plaintext.toLowerCase().includes(query.toLowerCase())) continue;
+
+        results.push({ ...msg, plaintext });
+      }
+
+      _printSearchResults(results, query, flags, 'personal', true);
+    } catch (err) {
+      if (err.response?.status === 403)
+        console.log('❌ Access denied — you are not a participant of this chat.');
+      else
+        console.log('❌ Client-side search failed:', err.response?.data?.error || err.message);
+    }
+
+    return;
+  }
+
+  // ── PATH B: server-side $text search (room / group) ─────────────────────────
+  const params = new URLSearchParams();
+
+  if (query)         params.set('q',        query);
+  if (flags.sender)  params.set('sender',   flags.sender);
+  if (flags.from)    params.set('from',     flags.from);
+  if (flags.to)      params.set('to',       flags.to);
+  if (flags.type)    params.set('chatType', flags.type);
+  if (flags.limit)   params.set('limit',    flags.limit);
+
+  if (hereChat) {
+    params.set('chatId',   hereChat.id);
+    params.set('chatType', hereChat.type);
+  }
+
+  if (![...params].length) {
+    console.log('❌ Provide at least a search term or one of: --sender, --from, --to');
+    console.log('   Run /search --help for usage.');
+    return;
+  }
+
+  try {
+    const r = await axios.get(`${BASE_URL}/search?${params.toString()}`,
+      { headers: { Authorization: `Bearer ${accessToken}` } });
+
+    _printSearchResults(r.data.results || [], query, flags, flags.type || 'all', false);
+  } catch (err) {
+    if (err.response?.status === 400)
+      console.log('❌ ' + err.response.data.error);
+    else
+      console.log('❌ Search failed:', err.response?.data?.error || err.message);
+  }
+};
+
+/**
+ * Shared result printer used by both search paths.
+ * `isLocal` = true means results already have a `plaintext` field (client-side path).
+ */
+const _printSearchResults = (results, query, flags, chatTypeLabel, isLocal) => {
+  const total  = results.length;
+  const limited = flags.limit ? results.slice(0, parseInt(flags.limit)) : results;
+  const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  console.log('\n' + '━'.repeat(60));
+
+  if (query) console.log(`🔍 Results for "${query}" — ${total} found`);
+  else       console.log(`🔍 Search results — ${total} found`);
+
+  if (flags.sender) console.log(`   Sender  : ${flags.sender}`);
+  if (flags.from)   console.log(`   From    : ${flags.from}`);
+  if (flags.to)     console.log(`   To      : ${flags.to}`);
+  if (flags.here)   console.log(`   Scope   : current chat`);
+  if (flags.type)   console.log(`   Type    : ${flags.type}`);
+  if (isLocal)      console.log(`   Method  : client-side (decrypted locally)`);
+
+  console.log('━'.repeat(60));
+
+  if (!limited.length) {
+    console.log('   No messages found.');
+  } else {
+    limited.forEach((msg, idx) => {
+      // Use decrypted plaintext for client-side results, content for server-side
+      const raw     = isLocal ? (msg.plaintext || '') : (msg.content || '');
+      const content = query
+        ? raw.replace(new RegExp(`(${escapeRegex(query)})`, 'gi'), '【$1】')
+        : raw;
+
+      const typeLabel =
+        (msg.chatType || chatTypeLabel) === 'personal' ? '🔒 personal' :
+        (msg.chatType || chatTypeLabel) === 'group'    ? '👥 group'    :
+                                                          '💬 room';
+
+      const sender = isLocal ? msg.senderName : msg.sender;
+      const date   = msg.date || new Date(msg.createdAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+      const time   = msg.time || new Date(msg.createdAt).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+
+      console.log(`\n   ${idx + 1}. [${date}  ${time}]  ${sender}`);
+      console.log(`      ${content}`);
+      console.log(`      ${typeLabel}`);
+    });
+  }
+
+  console.log('\n' + '━'.repeat(60) + '\n');
+};
+
 // ── Auth ──────────────────────────────────────────────────────────────────────
 
 const menu = () => {
   inChat = false;
   console.log('\n=== Terminal Chat Client ===');
-  console.log('1. Login');
-  console.log('2. Register');
-  console.log('3. Exit');
+  console.log('1. Login\n2. Register\n3. Exit');
   rl.question('\nChoose an option: ', (input) => {
     if (!input?.trim()) { console.log('❌ Please enter an option'); menu(); return; }
     handleChoice(input.trim());
@@ -216,7 +403,6 @@ const promptLogin = () => {
       try {
         const response = await axios.post(`${BASE_URL}/login`, { username, password });
 
-        // Store tokens FIRST — initEncryption needs accessToken
         token        = response.data.token;
         accessToken  = response.data.accessToken;
         refreshToken = response.data.refreshToken;
@@ -228,7 +414,7 @@ const promptLogin = () => {
         console.log(`Welcome, ${currentUser.username}!`);
         console.log('Access Token:', accessToken.substring(0, 20) + '...');
         if (refreshToken) console.log('✅ Refresh token stored in memory');
-        else              console.log('⚠️ Warning: No refresh token received.');
+        else              console.log('⚠️ No refresh token received.');
 
         await initEncryption(password);
         await fetchAvailableUsers();
@@ -259,7 +445,8 @@ const promptRegister = () => {
 
 const fetchAvailableUsers = async () => {
   try {
-    const r = await axios.get(`${BASE_URL}/users`, { headers: { Authorization: `Bearer ${accessToken}` } });
+    const r = await axios.get(`${BASE_URL}/users`,
+      { headers: { Authorization: `Bearer ${accessToken}` } });
     const users = r.data.users || r.data || [];
     availablePersonalChats = users
       .filter(u => u._id.toString() !== currentUser.id?.toString())
@@ -281,7 +468,7 @@ const showAuthenticatedMenu = () => {
   console.log('4. 🔑 Verify Token');
   console.log('5. 📱 View My Devices');
   console.log('6. 🚪 Logout');
-  console.log('\n💡 Commands: /fingerprint, /verify, /devices, /alerts, /help');
+  console.log('\n💡 Commands: /fingerprint, /verify, /devices, /alerts, /search, /help');
 
   rl.question('\nChoose an option: ', async (input) => {
     if (!input?.trim()) { console.log('❌ Please enter an option'); showAuthenticatedMenu(); return; }
@@ -303,7 +490,8 @@ const showAuthenticatedMenu = () => {
 const listSessions = async () => {
   if (!accessToken) { console.log('❌ You need to login first'); return; }
   try {
-    const r    = await axios.get(`${BASE_URL}/sessions`, { headers: { Authorization: `Bearer ${accessToken}` } });
+    const r    = await axios.get(`${BASE_URL}/sessions`,
+      { headers: { Authorization: `Bearer ${accessToken}` } });
     const data = r.data.data;
     console.log('\n' + '━'.repeat(60));
     console.log(`📊 YOUR ACTIVE SESSIONS (${data.total})`);
@@ -325,8 +513,8 @@ const listSessions = async () => {
     console.log('━'.repeat(60) + '\n');
   } catch (err) {
     if (err.response?.status === 401) {
-      const refreshed = await refreshAccessToken();
-      if (refreshed) await listSessions();
+      const ok = await refreshAccessToken();
+      if (ok) await listSessions();
       else console.log('❌ Session expired. Please login again.');
     } else {
       console.log('❌ Failed to get sessions:', err.response?.data?.error || err.message);
@@ -349,14 +537,17 @@ const showSessionDetails = async (sId) => {
     console.log(`Status: ${s.isTrusted ? '✓ Trusted' : '⚠️ Not trusted'}`);
     console.log('━'.repeat(60) + '\n');
   } catch (err) {
-    console.log(err.response?.status === 404 ? '❌ Session not found' : '❌ ' + (err.response?.data?.error || err.message));
+    console.log(err.response?.status === 404
+      ? '❌ Session not found'
+      : '❌ ' + (err.response?.data?.error || err.message));
   }
 };
 
 const logoutSession = async (sId) => {
   if (!accessToken) { console.log('❌ You need to login first'); return; }
   try {
-    await axios.delete(`${BASE_URL}/sessions/${sId}`, { headers: { Authorization: `Bearer ${accessToken}` } });
+    await axios.delete(`${BASE_URL}/sessions/${sId}`,
+      { headers: { Authorization: `Bearer ${accessToken}` } });
     console.log('✅ Session terminated successfully');
     await listSessions();
   } catch (err) {
@@ -369,7 +560,8 @@ const logoutSession = async (sId) => {
 const logoutAllOtherDevices = async () => {
   if (!accessToken) { console.log('❌ You need to login first'); return; }
   try {
-    const r = await axios.post(`${BASE_URL}/sessions/logout-all`, {}, { headers: { Authorization: `Bearer ${accessToken}` } });
+    const r = await axios.post(`${BASE_URL}/sessions/logout-all`, {},
+      { headers: { Authorization: `Bearer ${accessToken}` } });
     console.log(`✅ ${r.data.message}`);
     await listSessions();
   } catch (err) { console.log('❌', err.response?.data?.error || err.message); }
@@ -378,7 +570,8 @@ const logoutAllOtherDevices = async () => {
 const trustDevice = async (sId) => {
   if (!accessToken) { console.log('❌ You need to login first'); return; }
   try {
-    await axios.post(`${BASE_URL}/sessions/${sId}/trust`, {}, { headers: { Authorization: `Bearer ${accessToken}` } });
+    await axios.post(`${BASE_URL}/sessions/${sId}/trust`, {},
+      { headers: { Authorization: `Bearer ${accessToken}` } });
     console.log('✅ Device marked as trusted');
     await listSessions();
   } catch (err) { console.log('❌', err.response?.data?.error || err.message); }
@@ -388,7 +581,8 @@ const verifyToken = async () => {
   try {
     const t = accessToken || token;
     if (!t) { console.log('❌ No token available'); return; }
-    const r = await axios.post(`${BASE_URL}/verify`, {}, { headers: { Authorization: `Bearer ${t}` } });
+    const r = await axios.post(`${BASE_URL}/verify`, {},
+      { headers: { Authorization: `Bearer ${t}` } });
     console.log('✅ Token is valid! User:', r.data.user);
   } catch {
     console.log('❌ Token is invalid or expired');
@@ -399,7 +593,8 @@ const verifyToken = async () => {
 const cleanupOldSessions = async () => {
   if (!accessToken) { console.log('❌ You need to login first'); return; }
   try {
-    const r = await axios.post(`${BASE_URL}/sessions/cleanup`, {}, { headers: { Authorization: `Bearer ${accessToken}` } });
+    const r = await axios.post(`${BASE_URL}/sessions/cleanup`, {},
+      { headers: { Authorization: `Bearer ${accessToken}` } });
     console.log(`✅ ${r.data.message}`);
     await listSessions();
   } catch (err) { console.log('❌', err.response?.data?.error || err.message); }
@@ -408,7 +603,8 @@ const cleanupOldSessions = async () => {
 const cleanupAllSessions = async () => {
   if (!accessToken) { console.log('❌ You need to login first'); return; }
   try {
-    const r = await axios.post(`${BASE_URL}/sessions/cleanup-all`, {}, { headers: { Authorization: `Bearer ${accessToken}` } });
+    const r = await axios.post(`${BASE_URL}/sessions/cleanup-all`, {},
+      { headers: { Authorization: `Bearer ${accessToken}` } });
     console.log(`✅ ${r.data.message}`);
     await listSessions();
   } catch (err) { console.log('❌', err.response?.data?.error || err.message); }
@@ -417,7 +613,8 @@ const cleanupAllSessions = async () => {
 const forceLogoutSession = async (sId) => {
   if (!accessToken) { console.log('❌ You need to login first'); return; }
   try {
-    const r = await axios.post(`${BASE_URL}/sessions/${sId}/force-logout`, {}, { headers: { Authorization: `Bearer ${accessToken}` } });
+    const r = await axios.post(`${BASE_URL}/sessions/${sId}/force-logout`, {},
+      { headers: { Authorization: `Bearer ${accessToken}` } });
     console.log(`✅ ${r.data.message}`);
     await listSessions();
   } catch (err) { console.log('❌', err.response?.data?.error || err.message); }
@@ -426,7 +623,8 @@ const forceLogoutSession = async (sId) => {
 const checkSuspiciousSessions = async () => {
   if (!accessToken) { console.log('❌ You need to login first'); return; }
   try {
-    const r = await axios.get(`${BASE_URL}/sessions/suspicious`, { headers: { Authorization: `Bearer ${accessToken}` } });
+    const r = await axios.get(`${BASE_URL}/sessions/suspicious`,
+      { headers: { Authorization: `Bearer ${accessToken}` } });
     if (!r.data.data.length) { console.log('✅ No suspicious sessions found'); return; }
     console.log('\n⚠️ SUSPICIOUS SESSIONS FOUND');
     r.data.data.forEach(s => {
@@ -445,7 +643,6 @@ const refreshAccessToken = async () => {
     accessToken = r.data.accessToken;
     if (r.data.refreshToken) {
       refreshToken = r.data.refreshToken;
-      console.log('✅ Refresh token rotated and stored successfully');
     } else {
       console.log('⚠️ Server did not return a new refresh token. Please login again.');
       cleanup(); menu(); return false;
@@ -456,7 +653,7 @@ const refreshAccessToken = async () => {
     console.log('❌ Failed to refresh token:', err.response?.data?.error || err.message);
     if (err.response?.data?.error?.includes('Security alert') ||
         err.response?.data?.error?.includes('token reuse')) {
-      console.log('\n🔐 SECURITY ALERT: Possible token theft detected! All sessions terminated.\n');
+      console.log('\n🔐 SECURITY ALERT: Possible token theft! All sessions terminated.\n');
       cleanup(); menu();
     } else if (err.response?.status === 401) {
       console.log('⚠️ Session expired. Please login again.');
@@ -486,14 +683,14 @@ const isTokenExpired = () => {
 const getAlertHistory = async () => {
   if (!accessToken) { console.log('❌ You need to login first'); return; }
   try {
-    const r      = await axios.get(`${BASE_URL}/alerts/history`, { headers: { Authorization: `Bearer ${accessToken}` } });
+    const r      = await axios.get(`${BASE_URL}/alerts/history`,
+      { headers: { Authorization: `Bearer ${accessToken}` } });
     const alerts = r.data.data;
     if (!alerts.length) { console.log('No alerts found'); return; }
     console.log('\n' + '━'.repeat(60) + '\n🔔 ALERT HISTORY\n' + '━'.repeat(60));
     alerts.forEach(alert => {
-      const icon   = getAlertIcon(alert.type);
       const sColor = getSeverityColor(alert.severity);
-      console.log(`\n${icon} ${alert.title} [${sColor}${alert.severity}${colors.reset}]`);
+      console.log(`\n${getAlertIcon(alert.type)} ${alert.title} [${sColor}${alert.severity}${colors.reset}]`);
       console.log(`   📅 ${new Date(alert.timestamp).toLocaleString()}`);
       console.log(`   📝 ${alert.message}`);
       if (alert.details?.device)   console.log(`   💻 Device: ${alert.details.device}`);
@@ -508,7 +705,8 @@ const getAlertHistory = async () => {
 const clearAlerts = async () => {
   if (!accessToken) { console.log('❌ You need to login first'); return; }
   try {
-    await axios.delete(`${BASE_URL}/alerts`, { headers: { Authorization: `Bearer ${accessToken}` } });
+    await axios.delete(`${BASE_URL}/alerts`,
+      { headers: { Authorization: `Bearer ${accessToken}` } });
     console.log('✅ All alerts cleared');
   } catch (err) { console.log('❌', err.response?.data?.error || err.message); }
 };
@@ -516,11 +714,9 @@ const clearAlerts = async () => {
 const respondToAlert = async (alertId, action) => {
   if (!accessToken) { console.log('❌ You need to login first'); return; }
   try {
-    const r = await axios.post(
-      `${BASE_URL}/alerts/${alertId}/respond`,
+    const r = await axios.post(`${BASE_URL}/alerts/${alertId}/respond`,
       { action },
-      { headers: { Authorization: `Bearer ${accessToken}` } }
-    );
+      { headers: { Authorization: `Bearer ${accessToken}` } });
     console.log(`✅ ${r.data.message}`);
     if (action === 'trust_device') await listSessions();
   } catch (err) { console.log('❌', err.response?.data?.error || err.message); }
@@ -546,24 +742,12 @@ const showPersonalChats = () => {
   });
 };
 
-/**
- * FIX: Use a canonical sorted-pair room ID so each user pair gets its own
- * private room regardless of who initiates the chat.
- *
- * Before:  room = "personal:recipientId"  ← ALL chats with rame share one room
- * After:   room = "personal:smallerId_largerId"  ← each pair has its own room
- */
 const startPersonalChat = (recipientId) => {
   const user = availablePersonalChats.find(u => u.id === recipientId);
   if (!user) { console.log('❌ User not found.'); showPersonalChats(); return; }
 
   const canonicalId = personalChatId(currentUser.id, recipientId);
-
-  currentChat = {
-    id:          canonicalId,   // stable sorted-pair ID used as the room name
-    type:        'personal',
-    recipientId: recipientId    // the other user — used for public-key lookup
-  };
+  currentChat = { id: canonicalId, type: 'personal', recipientId };
   currentRoom = `personal:${canonicalId}`;
 
   console.log(`\nStarting 🔒 encrypted personal chat with ${user.name}...`);
@@ -573,7 +757,6 @@ const startPersonalChat = (recipientId) => {
     connectWebSocket(true, canonicalId, 'personal');
   } else {
     socket.emit('join-chat', { chatId: canonicalId, chatType: 'personal' });
-    enterChat();
   }
 };
 
@@ -596,13 +779,16 @@ const joinGroupChat = (groupId) => {
   currentRoom = `group:${groupId}`;
   console.log(`\nJoining group chat: ${group.name}...`);
   if (!socket || !socket.connected) connectWebSocket(true, groupId, 'group');
-  else { socket.emit('join-chat', { chatId: groupId, chatType: 'group' }); enterChat(); }
+  else socket.emit('join-chat', { chatId: groupId, chatType: 'group' });
 };
 
 const enterChat = () => {
   inChat = true;
-  // Reset — we'll update once the server sends chat-users or user-joined
-  recipientOnline = false;
+  if (currentChat.type === 'personal' && currentChat.recipientId) {
+    recipientOnline = onlineUserIds.has(currentChat.recipientId.toString());
+  } else {
+    recipientOnline = true;
+  }
   rl.setPrompt(`${currentUser.username}@${currentRoom}${currentChat.type === 'personal' ? ' 🔒' : ''}> `);
   rl.prompt();
 };
@@ -621,9 +807,6 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     console.log('✅ Connected to chat server');
     if (joinSpecific && chatId && chatType) {
       socket.emit('join-chat', { chatId, chatType });
-      // Ask server for current room occupants immediately so we know if
-      // the recipient is already present before anyone sends a message.
-      socket.emit('get-chat-users', { chatId, chatType });
     } else {
       socket.emit('join-room', currentRoom);
     }
@@ -638,12 +821,6 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     }
   });
 
-  // ── History ─────────────────────────────────────────────────────────────────
-  //
-  // For each encrypted message we pick the bundle WE can decrypt:
-  //   • Message I sent    → encryptedContentForSender (our own copy)
-  //   • Message I received → encryptedContent          (recipient = us)
-
   socket.on('message-history', async ({ messages }) => {
     if (messages.length > 0) {
       console.log('\n📜 Previous messages:');
@@ -655,21 +832,18 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
         const time   = new Date(msg.createdAt).toLocaleTimeString();
 
         if (msg.isEncrypted) {
-          const rawBundle = isMine
-            ? msg.encryptedContentForSender   // our sent message → our copy
-            : msg.encryptedContent;            // received message → our copy as recipient
-
+          const rawBundle = isMine ? msg.encryptedContentForSender : msg.encryptedContent;
           if (rawBundle) {
             try {
               const bundle    = typeof rawBundle === 'string' ? JSON.parse(rawBundle) : rawBundle;
               const decrypted = await decryptMessage(bundle);
               if (decrypted) console.log(`[${time}] ${sender}: ${decrypted}`);
-              else           console.log(`[${time}] ${sender}: [🔒 key mismatch — message from before key change]`);
+              else           console.log(`[${time}] ${sender}: [🔒 key mismatch]`);
             } catch {
               console.log(`[${time}] ${sender}: [🔒 could not parse bundle]`);
             }
           } else {
-            console.log(`[${time}] ${sender}: [🔒 no decryptable copy — sent before history fix]`);
+            console.log(`[${time}] ${sender}: [🔒 no decryptable copy]`);
           }
         } else {
           console.log(`[${time}] ${sender}: ${msg.content || ''}`);
@@ -680,10 +854,31 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     } else {
       console.log('No previous messages in this chat');
     }
+
+    if (currentChat.type === 'personal' && currentChat.recipientId && !recipientOnline) {
+      const name = availablePersonalChats.find(u => u.id === currentChat.recipientId)?.name || 'The other person';
+      console.log(`⏳ ${name} is not online yet. You can send messages once they connect.`);
+    }
+
     enterChat();
   });
 
   socket.on('online-users', (users) => {
+    onlineUserIds = new Set(users.map(u => u.id?.toString()));
+
+    if (inChat && currentChat.type === 'personal' && currentChat.recipientId) {
+      const was = recipientOnline;
+      recipientOnline = onlineUserIds.has(currentChat.recipientId.toString());
+
+      if (!was && recipientOnline) {
+        const name = availablePersonalChats.find(u => u.id === currentChat.recipientId)?.name || 'The other person';
+        printMessage(`✅ ${name} is online — you can now send messages!`);
+      } else if (was && !recipientOnline) {
+        const name = availablePersonalChats.find(u => u.id === currentChat.recipientId)?.name || 'The other person';
+        printMessage(`⏳ ${name} went offline. Messages blocked until they reconnect.`);
+      }
+    }
+
     if (inChat) {
       console.clear();
       console.log(`👥 Online (${users.length}): ${users.map(u => u.username).join(', ')}`);
@@ -692,10 +887,10 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     }
   });
 
-  // Incoming message from someone else
   socket.on('new-message', async (data) => {
     if (!inChat) return;
     if (data.from === currentUser.id || data.from === currentUser._id?.toString()) return;
+    if (data.chatId && data.chatId !== currentChat.id) return;
 
     const username = data.fromUsername || data.senderName || 'Unknown';
 
@@ -712,7 +907,6 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     }
   });
 
-  // Delivery confirmation for our own encrypted messages
   socket.on('message-sent', (data) => {
     if (!inChat) return;
     const time = new Date(data.createdAt).toLocaleTimeString();
@@ -722,53 +916,36 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
   socket.on('security-alert', (alert) => {
     console.log('\n' + '🔐'.repeat(20));
     const iconMap = {
-      NEW_DEVICE_LOGIN:     '🆕',
-      FORCE_LOGOUT:         '⚠️',
-      SESSION_TERMINATED:   '🔚',
-      TOKEN_THEFT_DETECTED: '🚨',
-      SESSION_EXPIRING:     '⏰',
-      SUSPICIOUS_ACTIVITY:  '⚠️'
+      NEW_DEVICE_LOGIN: '🆕', FORCE_LOGOUT: '⚠️', SESSION_TERMINATED: '🔚',
+      TOKEN_THEFT_DETECTED: '🚨', SESSION_EXPIRING: '⏰', SUSPICIOUS_ACTIVITY: '⚠️'
     };
     const sColor = getSeverityColor(alert.severity);
     console.log(`${iconMap[alert.type] || '🔐'} ${sColor}${alert.title || alert.type}${colors.reset}`);
     console.log('🔐'.repeat(20));
     console.log(alert.message || '');
-    if (alert.details?.device)              console.log(`\n💻 Device: ${alert.details.device}`);
-    if (alert.details?.os)                  console.log(`🖥️  OS: ${alert.details.os}`);
-    if (alert.details?.browser)             console.log(`🌐 Browser: ${alert.details.browser}`);
-    if (alert.details?.location)            console.log(`📍 Location: ${alert.details.location} ${alert.details.flag || ''}`);
-    if (alert.details?.ip)                  console.log(`🌍 IP: ${alert.details.ip}`);
-    if (alert.details?.riskScore !== undefined) console.log(`📊 Risk Score: ${alert.details.riskScore}/100`);
-    if (alert.timestamp) console.log(`🕐 Time: ${new Date(alert.timestamp).toLocaleString()}`);
+    if (alert.details?.device)                  console.log(`\n💻 Device: ${alert.details.device}`);
+    if (alert.details?.location)                console.log(`📍 Location: ${alert.details.location}`);
+    if (alert.details?.ip)                      console.log(`🌍 IP: ${alert.details.ip}`);
+    if (alert.details?.riskScore !== undefined) console.log(`📊 Risk: ${alert.details.riskScore}/100`);
+    if (alert.timestamp) console.log(`🕐 ${new Date(alert.timestamp).toLocaleString()}`);
     if (alert.actions?.length) {
-      console.log('\n⚡ Available actions:');
+      console.log('\n⚡ Actions:');
       alert.actions.forEach(a => console.log(`   /respond ${alert.id} ${a.action} - ${a.label}`));
     }
     console.log('🔐'.repeat(20) + '\n');
-    if (alert.severity === 'CRITICAL') {
-      console.log('⚠️ CRITICAL: Please take action immediately!');
-      console.log('   Type /alerts to see all alerts\n');
-    }
     if (inChat) rl.prompt();
   });
 
   socket.on('force-disconnect', (data) => {
-    console.log('\n' + '⚠️'.repeat(20));
-    console.log('⚠️ FORCE DISCONNECT');
-    console.log('⚠️'.repeat(20));
+    console.log('\n⚠️ FORCE DISCONNECT');
     console.log(data.message || '');
     if (data.terminatedBy) console.log(`Terminated by: ${data.terminatedBy}`);
-    if (data.time)         console.log(`Time: ${data.time}`);
-    console.log('⚠️'.repeat(20) + '\n');
-    console.log('🔒 You have been logged out from this session. Please login again.\n');
+    console.log('🔒 Please login again.\n');
     cleanup(); menu();
   });
 
   socket.on('rate-limit-status', (s) => {
-    console.log(`\n📊 Rate Limit Status:`);
-    console.log(`Messages: ${s.messages.remaining}/${s.messages.total} remaining`);
-    if (s.messages.resetIn > 0) console.log(`Messages reset in: ${s.messages.resetIn}s`);
-    console.log(`Joins: ${s.joins.remaining}/${s.joins.total} remaining`);
+    console.log(`\n📊 Messages: ${s.messages.remaining}/${s.messages.total}  Joins: ${s.joins.remaining}/${s.joins.total}`);
     if (s.penalized) console.log('⚠️ Account temporarily restricted');
     console.log('');
   });
@@ -787,38 +964,19 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
 
   socket.on('user-joined', (data) => {
     if (!inChat || data.userId === currentUser.id) return;
-    const name = data.username || data.fromUsername || 'Unknown';
-    printMessage(`🟢 ${name} joined the chat`);
-    if (currentChat.type === 'personal') {
-      recipientOnline = true;
-      printMessage(`✅ ${name} is here — you can now send messages!`);
-    }
+    printMessage(`🟢 ${data.username || 'Unknown'} joined the room`);
   });
 
   socket.on('user-left', (data) => {
     if (!inChat || data.userId === currentUser.id) return;
-    printMessage(`🔴 ${data.username} left the chat`);
-    if (currentChat.type === 'personal') {
-      recipientOnline = false;
-      printMessage(`⏳ Waiting for ${data.username} to rejoin before you can send messages.`);
-    }
+    printMessage(`🔴 ${data.username} left the room`);
   });
 
   socket.on('joined-chat', (data) => { if (inChat) printMessage(`\n✅ ${data.message}`); });
 
   socket.on('chat-users', (users) => {
-    if (!inChat) return;
-    if (users.length > 0)
-      printMessage(`\n👥 Users in this chat: ${users.map(u => u.username).join(', ')}`);
-    // For personal chats check if anyone other than us is present
-    if (currentChat.type === 'personal') {
-      const myId = currentUser.id?.toString() || currentUser._id?.toString();
-      const others = users.filter(u => u.id?.toString() !== myId);
-      recipientOnline = others.length > 0;
-      if (!recipientOnline) {
-        printMessage(`⏳ You're alone — waiting for the other person to join before you can send messages.`);
-      }
-    }
+    if (inChat && users.length > 0)
+      printMessage(`\n👥 In this room: ${users.map(u => u.username).join(', ')}`);
   });
 
   socket.on('user-typing', (data) => {
@@ -829,7 +987,7 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
   socket.on('error', (data) => {
     if (data.code === 'RATE_LIMITED') {
       printMessage(`⏱️ ${data.message}`);
-      if (data.retryAfter) printMessage(`Please wait ${data.retryAfter} seconds before trying again.`);
+      if (data.retryAfter) printMessage(`Wait ${data.retryAfter}s.`);
     } else if (inChat) {
       printMessage(`❌ Error: ${data.message}`);
     }
@@ -837,29 +995,19 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
 
   socket.on('disconnect', () => {
     console.log('\n❌ Disconnected from server');
-    if (inChat) { inChat = false; showAuthenticatedMenu(); }
-    else menu();
+    if (inChat) { inChat = false; showAuthenticatedMenu(); } else menu();
   });
 };
 
 // ── Message sending ───────────────────────────────────────────────────────────
-//
-// For personal chats we encrypt TWICE in parallel:
-//   bundleForRecipient — encrypted with recipient's public key  (stored as encryptedContent)
-//   bundleForSelf      — encrypted with our own public key      (stored as encryptedContentForSender)
-//
-// FIX: Use currentChat.recipientId (the actual other user) for public-key lookup,
-// NOT currentChat.id (which is now the sorted pair canonical ID, not a valid userId).
 
 rl.on('line', async (input) => {
   if (!socket || !socket.connected || !inChat) return;
   if (input.startsWith('/')) { await handleCommand(input); return; }
   if (!input.trim()) { rl.prompt(); return; }
 
-  // For personal chats, block sending until the other person is in the room.
-  // Group chats and general room always allow sending.
   if (currentChat.type === 'personal' && !recipientOnline) {
-    printMessage(`⏳ Can't send yet — waiting for the other person to join.`);
+    printMessage(`⏳ Can't send yet — waiting for the other person to connect.`);
     rl.prompt();
     return;
   }
@@ -871,25 +1019,21 @@ rl.on('line', async (input) => {
 
   if (currentChat.type === 'personal') {
     try {
-      // FIX: look up the recipient's public key by recipientId, not by chatId
-      const recipientId = currentChat.recipientId;
       const keyRes = await axios.get(
-        `${BASE_URL}/encryption/public-key/${recipientId}`,
+        `${BASE_URL}/encryption/public-key/${currentChat.recipientId}`,
         { headers: { Authorization: `Bearer ${accessToken}` } }
       );
 
       if (keyRes.data.publicKey) {
-        // Encrypt for recipient AND for ourselves simultaneously
         const [bundleForRecipient, bundleForSelf] = await Promise.all([
-          encryptMessage(plaintext, recipientId),     // recipient decrypts this
-          encryptMessage(plaintext, currentUser.id)   // we decrypt this from history
+          encryptMessage(plaintext, currentChat.recipientId),
+          encryptMessage(plaintext, currentUser.id)
         ]);
 
         if (bundleForRecipient && bundleForSelf) {
           contentToSend = JSON.stringify(bundleForRecipient);
           selfContent   = JSON.stringify(bundleForSelf);
           isEncrypted   = true;
-          // Show our own message immediately in plaintext
           printMessage(`[${new Date().toLocaleTimeString()}] 🔒 You: ${plaintext}`);
         } else {
           console.log('⚠️ Encryption failed — sending plain text');
@@ -904,10 +1048,10 @@ rl.on('line', async (input) => {
 
   if (currentChat.type === 'personal' || currentChat.type === 'group') {
     socket.emit('send-message', {
-      chatId:      currentChat.id,    // canonical sorted-pair ID for the room
+      chatId:      currentChat.id,
       chatType:    currentChat.type,
       content:     contentToSend,
-      selfContent,                    // sender's own bundle for history decryption
+      selfContent,
       isEncrypted
     });
   } else {
@@ -928,7 +1072,8 @@ const logout = async () => {
   try {
     if (accessToken) {
       try {
-        await axios.post(`${BASE_URL}/logout`, {}, { headers: { Authorization: `Bearer ${accessToken}` } });
+        await axios.post(`${BASE_URL}/logout`, {},
+          { headers: { Authorization: `Bearer ${accessToken}` } });
         console.log('✅ Server session terminated');
       } catch (err) {
         if (err.response?.status !== 401)
@@ -952,37 +1097,23 @@ const getTokenTimeLeft = async () => {
 };
 
 const cleanup = () => {
-  socket?.disconnect();
-  socket = null;
+  socket?.disconnect(); socket = null;
   if (refreshInterval) { clearInterval(refreshInterval); refreshInterval = null; }
-  token          = null;
-  accessToken    = null;
-  refreshToken   = null;
-  sessionId      = null;
-  currentUser    = null;
-  userPrivateKey = null;
-  userPublicKey  = null;
-  userPassword   = null;
+  token = accessToken = refreshToken = sessionId = currentUser = null;
+  userPrivateKey = userPublicKey = userPassword = null;
   currentChat    = { id: 'general', type: 'room', recipientId: null };
   currentRoom    = 'general';
   inChat         = false;
   recipientOnline = false;
+  onlineUserIds   = new Set();
   availablePersonalChats = [];
 };
 
-/**
- * FIX: exitToMenu now properly tells the server to remove us from the chat
- * room before returning to the menu.  Previously the socket stayed in the room
- * and kept receiving events (user-joined, new-message, etc.) even after /exit.
- */
 const exitToMenu = () => {
   console.log('\n🔙 Returning to menu...');
-
-  // Tell the server to remove us from the current room
   if (socket?.connected && currentChat.type !== 'room') {
     socket.emit('exit-chat', { chatId: currentChat.id, chatType: currentChat.type });
   }
-
   inChat = false;
   showAuthenticatedMenu();
 };
@@ -998,34 +1129,43 @@ const handleCommand = async (command) => {
       console.log('\n' + '━'.repeat(60));
       console.log('📋 AVAILABLE COMMANDS');
       console.log('━'.repeat(60));
-      console.log('📱 CHAT COMMANDS:');
-      console.log('  /join [room]              - Join a room (not encrypted)');
-      console.log('  /personal                 - List personal chats (🔒 encrypted)');
+      console.log('📱 CHAT:');
+      console.log('  /join [room]              - Join a general room');
+      console.log('  /personal                 - List personal chats');
       console.log('  /groups                   - List group chats');
-      console.log('  /users                    - Show users in current chat');
+      console.log('  /users                    - Users in current chat');
       console.log('  /clear                    - Clear screen');
-      console.log('  /exit                     - Leave current chat → main menu');
-      console.log('  /fingerprint              - Show your encryption key fingerprint');
-      console.log('  /verify <userId> <fp>     - Verify a contact\'s fingerprint');
-      console.log('\n🔐 SESSION COMMANDS:');
-      console.log('  /devices                  - List all active devices / sessions');
-      console.log('  /devices details <id>     - Show session details');
-      console.log('  /devices trust <id>       - Mark device as trusted');
-      console.log('  /status                   - Show full session status');
-      console.log('  /logout [id]              - Logout self or a specific session');
+      console.log('  /exit                     - Leave chat → menu');
+      console.log('  /fingerprint              - Your encryption fingerprint');
+      console.log('  /verify <id> <fp>         - Verify contact fingerprint');
+      console.log('\n🔍 SEARCH:');
+      console.log('  /search <term>            - Full-text search (room/group)');
+      console.log('  /search <term> --here     - Search current chat');
+      console.log('                              (personal: decrypts locally)');
+      console.log('  /search --sender <name>   - Search by sender');
+      console.log('  /search --from YYYY-MM-DD - Search from date');
+      console.log('  /search --to   YYYY-MM-DD - Search to date');
+      console.log('  /search --type room|group - Search by chat type');
+      console.log('  /search --limit N         - Max results');
+      console.log('  /search --help            - Full search usage');
+      console.log('\n🔐 SESSION:');
+      console.log('  /devices                  - Active sessions');
+      console.log('  /devices details <id>     - Session details');
+      console.log('  /devices trust <id>       - Trust a device');
+      console.log('  /status                   - Full session status');
+      console.log('  /logout [id]              - Logout self or session');
       console.log('  /logout-other             - Logout all other devices');
-      console.log('  /refresh-token            - Manually refresh access token');
-      console.log('  /show-refresh             - Show refresh token info');
-      console.log('  /token                    - Show current token info');
-      console.log('  /alerts                   - Show alert history');
-      console.log('  /clear-alerts             - Clear all alerts');
-      console.log('  /respond <id> <action>    - Respond to an alert');
-      console.log('  /force-logout <id>        - Force logout a specific session');
-      console.log('  /suspicious               - Check for suspicious sessions');
+      console.log('  /refresh-token            - Manually refresh token');
+      console.log('  /token                    - Token info');
+      console.log('  /alerts                   - Alert history');
+      console.log('  /clear-alerts             - Clear alerts');
+      console.log('  /respond <id> <action>    - Respond to alert');
+      console.log('  /force-logout <id>        - Force logout session');
+      console.log('  /suspicious               - Suspicious sessions');
       console.log('  /cleanup                  - Clean up old sessions');
-      console.log('  /cleanup-all              - Clean up ALL other sessions');
-      console.log('  /limits                   - Show rate limit status');
-      console.log('  /quit                     - Exit the application');
+      console.log('  /cleanup-all              - Clean up all sessions');
+      console.log('  /limits                   - Rate limit status');
+      console.log('  /quit                     - Exit app');
       console.log('━'.repeat(60) + '\n');
       break;
 
@@ -1035,33 +1175,27 @@ const handleCommand = async (command) => {
 
     case '/join':
       if (!parts[1]) { console.log('❌ Usage: /join <roomName>'); break; }
-      // Leave current chat first if in one
-      if (socket?.connected && currentChat.type !== 'room') {
+      if (socket?.connected && currentChat.type !== 'room')
         socket.emit('exit-chat', { chatId: currentChat.id, chatType: currentChat.type });
-      }
       currentRoom = parts[1];
       currentChat = { id: parts[1], type: 'room', recipientId: null };
       socket?.emit('join-room', currentRoom);
-      console.log(`🚪 Joined room: #${currentRoom}`);
       rl.setPrompt(`${currentUser.username}@${currentRoom}> `);
       rl.prompt();
       break;
 
     case '/personal':
-      if (inChat) console.log('⚠️ Use /exit first to leave current chat');
-      else        showPersonalChats();
+      if (inChat) console.log('⚠️ Use /exit first'); else showPersonalChats();
       break;
 
     case '/groups':
-      if (inChat) console.log('⚠️ Use /exit first to leave current chat');
-      else        showGroups();
+      if (inChat) console.log('⚠️ Use /exit first'); else showGroups();
       break;
 
     case '/users':
       if (currentChat.type === 'personal' || currentChat.type === 'group')
         socket?.emit('get-chat-users', { chatId: currentChat.id, chatType: currentChat.type });
-      else
-        console.log('👥 In general room — use /personal or /groups for specific chats');
+      else console.log('👥 In general room — use /personal or /groups');
       break;
 
     case '/clear':
@@ -1077,6 +1211,10 @@ const handleCommand = async (command) => {
       else await verifyContact(parts[1], parts.slice(2).join(' '));
       break;
 
+    case '/search':
+      await searchMessages(parts.slice(1));
+      break;
+
     case '/devices':
     case '/sessions':
       if (parts[1] === 'details' && parts[2])    await showSessionDetails(parts[2]);
@@ -1085,18 +1223,12 @@ const handleCommand = async (command) => {
       break;
 
     case '/limits':
-      console.log('\n⏱️ Rate Limits:');
-      console.log('  • Messages: 60 per minute');
-      console.log('  • Chat joins: 10 per minute');
-      console.log('  • Events: 120 per minute');
-      console.log('  • Login attempts: 5 per 15 minutes');
-      console.log('  • Registration: 3 per hour\n');
+      console.log('\n⏱️ Rate Limits: 60 msgs/min · 10 joins/min · 5 logins/15min\n');
       if (socket?.connected) socket.emit('get-rate-limit-status');
       break;
 
     case '/logout':
-      if (parts.length > 1) await logoutSession(parts[1]);
-      else                   await logout();
+      if (parts.length > 1) await logoutSession(parts[1]); else await logout();
       break;
 
     case '/logout-other':
@@ -1105,7 +1237,7 @@ const handleCommand = async (command) => {
 
     case '/force-logout':
       if (parts.length > 1) await forceLogoutSession(parts[1]);
-      else                   console.log('Usage: /force-logout <sessionId>');
+      else console.log('Usage: /force-logout <sessionId>');
       break;
 
     case '/suspicious':
@@ -1114,16 +1246,11 @@ const handleCommand = async (command) => {
 
     case '/trust':
       if (parts.length > 1) await trustDevice(parts[1]);
-      else                   console.log('❌ Usage: /trust <sessionId>');
+      else console.log('❌ Usage: /trust <sessionId>');
       break;
 
-    case '/cleanup':
-      await cleanupOldSessions();
-      break;
-
-    case '/cleanup-all':
-      await cleanupAllSessions();
-      break;
+    case '/cleanup':     await cleanupOldSessions(); break;
+    case '/cleanup-all': await cleanupAllSessions(); break;
 
     case '/refresh-token':
       console.log('🔄 Manually refreshing token...');
@@ -1131,50 +1258,35 @@ const handleCommand = async (command) => {
       break;
 
     case '/show-refresh':
-      console.log('\n🔐 REFRESH TOKEN INFO');
-      console.log('━'.repeat(40));
-      console.log(`Has refresh token: ${refreshToken ? '✅ Yes' : '❌ No'}`);
+      console.log(`\nHas refresh token: ${refreshToken ? '✅ Yes' : '❌ No'}`);
       if (refreshToken) {
         try {
           const p = JSON.parse(atob(refreshToken.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
-          console.log(`Token: ${refreshToken.substring(0, 40)}...`);
-          console.log(`Length: ${refreshToken.length} characters`);
-          console.log(`Token type: ${payload.type}`);
-          console.log(`User ID: ${p.userId}`);
-          console.log(`Session ID: ${p.sessionId}`);
-          console.log(`Expires at: ${new Date(p.exp * 1000).toLocaleString()}`);
-        } catch { console.log('Could not decode token'); }
+          console.log(`Expires: ${new Date(p.exp * 1000).toLocaleString()}`);
+        } catch { console.log('Could not decode'); }
       }
-      console.log('━'.repeat(40) + '\n');
       break;
 
     case '/token':
       if (!accessToken) { console.log('❌ No token available'); break; }
       try {
-        const p          = JSON.parse(atob(accessToken.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
-        const expiryTime = new Date(p.exp * 1000);
-        const timeLeft   = Math.round((expiryTime - new Date()) / 60000);
+        const p  = JSON.parse(atob(accessToken.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
+        const t  = Math.round((p.exp * 1000 - Date.now()) / 60000);
         console.log('\n🔐 TOKEN INFORMATION');
         console.log('━'.repeat(40));
-        console.log(`User ID: ${p.userId}`);
-        console.log(`Session ID: ${p.sessionId}`);
-        console.log(`Token type: ${p.type}`);
-        console.log(`Version: ${p.version || 1}`);
-        console.log(`Issued at: ${new Date(p.iat * 1000).toLocaleString()}`);
-        console.log(`Expires at: ${expiryTime.toLocaleString()}`);
-        console.log(`Time left: ${timeLeft} minutes`);
-        console.log(`Status: ${timeLeft < 5 ? '⚠️ Expiring soon' : '✅ Valid'}`);
+        console.log(`User ID    : ${p.userId}`);
+        console.log(`Session ID : ${p.sessionId?.substring(0, 8)}...`);
+        console.log(`Type       : ${p.type}`);
+        console.log(`Version    : ${p.version || 1}`);
+        console.log(`Issued     : ${new Date(p.iat * 1000).toLocaleString()}`);
+        console.log(`Expires    : ${new Date(p.exp * 1000).toLocaleString()}`);
+        console.log(`Time left  : ${t} minutes  ${t < 5 ? '⚠️' : '✅'}`);
         console.log('━'.repeat(40) + '\n');
       } catch { console.log('❌ Could not decode token'); }
       break;
 
-    case '/alerts':
-      await getAlertHistory();
-      break;
-
-    case '/clear-alerts':
-      await clearAlerts();
-      break;
+    case '/alerts':       await getAlertHistory(); break;
+    case '/clear-alerts': await clearAlerts();     break;
 
     case '/respond':
       if (parts.length < 3) {
@@ -1187,25 +1299,20 @@ const handleCommand = async (command) => {
       break;
 
     case '/status':
-      console.log('\n📊 SESSION STATUS');
-      console.log('━'.repeat(40));
-      console.log(`Logged in: ${currentUser ? '✅ Yes' : '❌ No'}`);
-      console.log(`Username: ${currentUser?.username || 'N/A'}`);
-      console.log(`Has accessToken: ${accessToken ? '✅' : '❌'}`);
-      console.log(`Has refreshToken: ${refreshToken ? '✅' : '❌'}`);
-      console.log(`Encryption ready: ${userPrivateKey ? '🔐 Yes' : '⚠️ No'}`);
-      console.log(`Session ID: ${sessionId || 'N/A'}`);
-      console.log(`Current room: ${currentRoom}`);
-      console.log(`In chat: ${inChat ? '✅' : '❌'}`);
+      console.log('\n📊 SESSION STATUS\n' + '━'.repeat(40));
+      console.log(`Logged in       : ${currentUser ? '✅' : '❌'}  User: ${currentUser?.username || 'N/A'}`);
+      console.log(`Access token    : ${accessToken ? '✅' : '❌'}`);
+      console.log(`Refresh token   : ${refreshToken ? '✅' : '❌'}`);
+      console.log(`Encryption      : ${userPrivateKey ? '🔐 Ready' : '⚠️ Not init'}`);
+      console.log(`Room            : ${currentRoom}`);
+      console.log(`In chat         : ${inChat ? '✅' : '❌'}`);
+      console.log(`Recipient online: ${recipientOnline ? '✅' : '❌'}`);
       console.log(`Token expires in: ${await getTokenTimeLeft()}`);
       console.log('━'.repeat(40) + '\n');
       break;
 
     case '/quit':
-      console.log('👋 Goodbye!');
-      cleanup();
-      process.exit(0);
-      break;
+      console.log('👋 Goodbye!'); cleanup(); process.exit(0); break;
 
     default:
       console.log('❌ Unknown command. Type /help for available commands.');
@@ -1220,8 +1327,7 @@ console.log('   Option 3 (General Chat)  = no encryption (room messages are neve
 console.log('🔍 Checking server connection...');
 
 checkServerHealth().then(isHealthy => {
-  if (isHealthy) console.log('✅ Server is running');
-  else           console.log('❌ Server not reachable on port 3000. Make sure the server is running.');
+  console.log(isHealthy ? '✅ Server is running' : '❌ Server not reachable on port 3000.');
   menu();
 });
 
