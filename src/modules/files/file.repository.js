@@ -17,19 +17,19 @@ class FileRepository {
   async create(fileData) {
     try {
       console.log('📁 Creating file record:', fileData.fileName);
-      
+
       File.validate(fileData);
-      
+
       const file = {
         ...fileData,
         createdAt: new Date(),
         updatedAt: new Date(),
         isDeleted: false
       };
-      
+
       const result = await this.getCollection().insertOne(file);
       console.log('✅ File record created:', result.insertedId);
-      
+
       return {
         _id: result.insertedId,
         ...file

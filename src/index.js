@@ -1,7 +1,9 @@
 import axios from 'axios';
 import readline from 'readline';
 import { io } from 'socket.io-client';
-
+import fs from 'fs';
+import path from 'path';
+  
 const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
 
 const BASE_URL = 'http://localhost:3000';
@@ -798,9 +800,6 @@ const shareFile = async (filePath) => {
     console.log('❌ You need to login first');
     return;
   }
-  
-  const fs = await import('fs');
-  const path = await import('path');
   
   // Check if file exists
   if (!fs.existsSync(filePath)) {

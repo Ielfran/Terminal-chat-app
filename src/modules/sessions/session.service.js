@@ -1,4 +1,3 @@
-// src/modules/sessions/session.service.js
 import sessionRepository from './session.repository.js';
 import userRepository from '../user/user.repository.js'; // ADD THIS IMPORT
 import tokenUtils from '../../utils/token.utils.js';

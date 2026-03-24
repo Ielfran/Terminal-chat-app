@@ -7,7 +7,7 @@ class File {
     if (!fileData.fileSize || fileData.fileSize <= 0) {
       throw new Error('Invalid file size');
     }
-    if (!fileData.mimeType) {
+    if (!fileData.mimeType) {  // ← FIXED: was 'mimeType' not 'mime_type'
       throw new Error('MIME type is required');
     }
     if (!fileData.userId) {

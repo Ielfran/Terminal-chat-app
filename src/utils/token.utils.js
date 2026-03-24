@@ -52,18 +52,6 @@ class TokenUtils
     }
   }
 
-  isBot(userAgent) {
-      if (!userAgent) return false;
-      
-      const botPatterns = [
-          'bot', 'crawler', 'spider', 'scraper', 'curl',
-          'wget', 'python', 'java', 'node', 'go-http',
-          'headless', 'phantom', 'selenium', 'puppet'
-      ];
-      
-      const ua = userAgent.toLowerCase();
-      return botPatterns.some(pattern => ua.includes(pattern));
-  }
   verifyTokenVersion(token, expectedVersion)
   {
     try {

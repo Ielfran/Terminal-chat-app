@@ -149,3 +149,14 @@ export const deleteFile = async (req, res) => {
     res.status(400).json({ error: error.message });
   }
 };
+const fileController = {
+  uploadFile,
+  downloadFile,
+  getFileInfo,
+  getFilePreview,
+  getChatFiles,
+  getUserFiles,
+  deleteFile
+};
+
+export default fileController;

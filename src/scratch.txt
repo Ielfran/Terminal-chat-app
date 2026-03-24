@@ -1,5 +1,4 @@
-// app.js - CORRECTED ORDER
-
+// src/app.js
 import express from 'express';
 import * as authController from './modules/auth/auth.controller.js';
 import * as sessionController from './modules/sessions/session.controller.js';
@@ -9,12 +8,12 @@ import alertController from './modules/alerts/alert.controller.js';
 import encryptionController from './modules/encryption/encryption.controller.js';
 import userRepository from './modules/user/user.repository.js';
 import messageRepository from './modules/message/message.repository.js';
+import fileController from './modules/files/file.controller.js';
 
 const app = express();
 
 app.use(express.json());
 
-// Request logging
 app.use((req, res, next) => {
   console.log(`${new Date().toISOString()} - ${req.method} ${req.path}`);
   next();
@@ -31,15 +30,15 @@ app.post('/logout-all', requireAuth, authController.logoutAll);
 app.post('/verify',     requireAuth, authController.verify);
 
 // ── Session Management Routes ─────────────────────────────────────────────────
-app.get('/sessions',                          requireAuth, authController.getSessions);
-app.get('/sessions/current',                  requireAuth, authController.getCurrentSession);
-app.delete('/sessions/:sessionId',            requireAuth, authController.terminateSession);
-app.post('/sessions/:sessionId/trust',        requireAuth, sessionController.trustDevice);
-app.post('/sessions/cleanup',                 requireAuth, sessionController.cleanupOldSessions);
-app.post('/sessions/cleanup-all',             requireAuth, sessionController.cleanupAllSessions);
-app.post('/sessions/:sessionId/force-logout', requireAuth, sessionController.forceLogoutSession);
-app.post('/admin/users/:userId/force-logout-all', requireAuth, sessionController.forceLogoutAllUserSessions);
-app.post('/sessions/logout-all',              requireAuth, authController.logoutAll);
+app.get('/sessions',                               requireAuth, authController.getSessions);
+app.get('/sessions/current',                       requireAuth, authController.getCurrentSession);
+app.delete('/sessions/:sessionId',                 requireAuth, authController.terminateSession);
+app.post('/sessions/:sessionId/trust',             requireAuth, sessionController.trustDevice);
+app.post('/sessions/cleanup',                      requireAuth, sessionController.cleanupOldSessions);
+app.post('/sessions/cleanup-all',                  requireAuth, sessionController.cleanupAllSessions);
+app.post('/sessions/:sessionId/force-logout',      requireAuth, sessionController.forceLogoutSession);
+app.post('/admin/users/:userId/force-logout-all',  requireAuth, sessionController.forceLogoutAllUserSessions);
+app.post('/sessions/logout-all',                   requireAuth, authController.logoutAll);
 
 // ── Alert Routes ──────────────────────────────────────────────────────────────
 app.get('/alerts/history',                    requireAuth, alertController.getAlertHistory);
@@ -51,14 +50,23 @@ app.post('/alerts/:alertId/respond',          requireAuth, alertController.respo
 app.post('/alerts/type/:alertType/respond',   requireAuth, alertController.respondToAlertByType);
 
 // ── Encryption Routes ─────────────────────────────────────────────────────────
-app.post('/encryption/init',               requireAuth, encryptionController.initEncryption);
-app.post('/encryption/encrypt',            requireAuth, encryptionController.encrypt);
-app.post('/encryption/decrypt',            requireAuth, encryptionController.decrypt);
-app.get('/encryption/fingerprint',         requireAuth, encryptionController.getFingerprint);
-app.post('/encryption/verify',             requireAuth, encryptionController.verify);
+app.post('/encryption/init',              requireAuth, encryptionController.initEncryption);
+app.post('/encryption/encrypt',           requireAuth, encryptionController.encrypt);
+app.post('/encryption/decrypt',           requireAuth, encryptionController.decrypt);
+app.get('/encryption/fingerprint',        requireAuth, encryptionController.getFingerprint);
+app.post('/encryption/verify',            requireAuth, encryptionController.verify);
+
+// File Sharing Routes
+app.post('/files/upload', requireAuth, fileController.uploadFile);
+app.get('/files/download/:shareCode', requireAuth, fileController.downloadFile);
+app.get('/files/info/:shareCode', requireAuth, fileController.getFileInfo);
+app.get('/files/preview/:fileId', requireAuth, fileController.getFilePreview);
+app.get('/files/chat/:chatId/:chatType', requireAuth, fileController.getChatFiles);
+app.get('/files/user', requireAuth, fileController.getUserFiles);
+app.delete('/files/:fileId', requireAuth, fileController.deleteFile);
 
 // Public key lookup — needed by client before encrypting each message
-app.get('/encryption/public-key/:userId',  requireAuth, async (req, res) => {
+app.get('/encryption/public-key/:userId', requireAuth, async (req, res) => {
   try {
     const publicKey = await userRepository.getPublicKey(req.params.userId);
     if (!publicKey) return res.status(404).json({ error: 'User has no public key' });
@@ -68,7 +76,7 @@ app.get('/encryption/public-key/:userId',  requireAuth, async (req, res) => {
   }
 });
 
-// ── User listing — populates personal chat list in the client ─────────────────
+// ── User listing ──────────────────────────────────────────────────────────────
 app.get('/users', requireAuth, async (req, res) => {
   try {
     const users = await userRepository.getAllUsers();
@@ -78,19 +86,25 @@ app.get('/users', requireAuth, async (req, res) => {
   }
 });
 
-// ── Search Routes ─────────────────────────────────────────────────────────────
-// IMPORTANT: These must be BEFORE the 404 handler
-
-/**
- * GET /search
- * Full-text search across messages
- */
+// ── Server-side search (room / group plain-text messages) ─────────────────────
+//
+// GET /search
+//   q        — search term
+//   chatId   — restrict to a specific chat
+//   chatType — room | group | personal
+//   sender   — filter by sender name (partial, case-insensitive)
+//   from     — ISO date, earliest message
+//   to       — ISO date, latest message
+//   limit    — max results (default 20, max 50)
+//
+// NOTE: personal chat messages are encrypted (content: null) and are
+// intentionally not returned here. The client fetches them via
+// GET /chat/:chatId/messages and decrypts them locally.
 app.get('/search', requireAuth, async (req, res) => {
   try {
     const { q, chatId, chatType, sender, from, to, limit: rawLimit } = req.query;
     const limit = Math.min(parseInt(rawLimit) || 20, 50);
 
-    // Must provide at least one search criterion
     if (!q && !sender && !from && !to) {
       return res.status(400).json({
         error: 'Provide at least one search parameter: q, sender, from, or to'
@@ -98,21 +112,90 @@ app.get('/search', requireAuth, async (req, res) => {
     }
 
     const results = await messageRepository.searchMessages(q || '', {
-      chatId,
-      chatType,
-      sender,
-      from,
-      to,
-      limit
+      chatId, chatType, sender, from, to, limit
     });
 
     const formatted = results.map(msg => ({
-      id: msg._id.toString(),
-      content: msg.content,
-      sender: msg.senderName,
-      chatId: msg.chatId,
-      chatType: msg.chatType,
+      id:        msg._id.toString(),
+      content:   msg.content,
+      sender:    msg.senderName,
+      senderId:  msg.senderId?.toString(),
+      chatId:    msg.chatId,
+      chatType:  msg.chatType,
       createdAt: msg.createdAt,
+      date:      new Date(msg.createdAt).toLocaleDateString('en-US', {
+        month: 'short', day: 'numeric', year: 'numeric'
+      }),
+      time:      new Date(msg.createdAt).toLocaleTimeString('en-US', {
+        hour: '2-digit', minute: '2-digit'
+      })
+    }));
+
+    res.json({ success: true, query: q || null, total: formatted.length, results: formatted });
+  } catch (err) {
+    console.error('Search error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ── Chat message fetch for client-side decryption search ─────────────────────
+//
+// GET /chat/:chatId/messages
+//
+// Returns ALL messages for a chat (including encrypted ones) so the client
+// can decrypt them locally and search through the plaintext.
+//
+// Query params:
+//   chatType — required: personal | group | room
+//   from     — ISO date (optional) — filter to this date range
+//   to       — ISO date (optional)
+//   limit    — max messages to return (default 500, max 1000)
+//
+// Security: the user must be a participant of the chat.
+// For a personal chat the chatId is a sorted-pair of the two user IDs
+// (e.g. "userId1_userId2"), so we verify the requesting user is one of them.
+// For group chats we rely on the fact that only authenticated users can call
+// this endpoint (requireAuth) — add group membership checks if needed.
+app.get('/chat/:chatId/messages', requireAuth, async (req, res) => {
+  try {
+    const { chatId } = req.params;
+    const { chatType, from, to, limit: rawLimit } = req.query;
+    const requestingUserId = req.user.id.toString();
+
+    if (!chatType) {
+      return res.status(400).json({ error: 'chatType is required' });
+    }
+
+    // For personal chats, verify the requesting user is actually a participant
+    if (chatType === 'personal') {
+      const userIds = chatId.split('_');
+      if (!userIds.includes(requestingUserId)) {
+        return res.status(403).json({ error: 'You are not a participant of this chat' });
+      }
+    }
+
+    const limit = Math.min(parseInt(rawLimit) || 500, 1000);
+
+    const messages = await messageRepository.getAllChatMessages(
+      chatId,
+      chatType,
+      limit,
+      { from, to }
+    );
+
+    // Return the full message documents so the client can pick the correct
+    // encrypted bundle (encryptedContent vs encryptedContentForSender).
+    const formatted = messages.map(msg => ({
+      id:                        msg._id.toString(),
+      senderId:                  msg.senderId?.toString(),
+      senderName:                msg.senderName,
+      chatId:                    msg.chatId,
+      chatType:                  msg.chatType,
+      isEncrypted:               msg.isEncrypted || false,
+      content:                   msg.content || null,
+      encryptedContent:          msg.encryptedContent || null,
+      encryptedContentForSender: msg.encryptedContentForSender || null,
+      createdAt:                 msg.createdAt,
       date: new Date(msg.createdAt).toLocaleDateString('en-US', {
         month: 'short', day: 'numeric', year: 'numeric'
       }),
@@ -121,22 +204,14 @@ app.get('/search', requireAuth, async (req, res) => {
       })
     }));
 
-    res.json({
-      success: true,
-      query: q || null,
-      total: formatted.length,
-      results: formatted
-    });
+    res.json({ success: true, chatId, chatType, total: formatted.length, messages: formatted });
   } catch (err) {
-    console.error('Search error:', err);
+    console.error('Chat messages fetch error:', err);
     res.status(500).json({ error: err.message });
   }
 });
 
-/**
- * GET /search/suggestions
- * Returns autocomplete suggestions for partial search query
- */
+// ── Search suggestions ────────────────────────────────────────────────────────
 app.get('/search/suggestions', requireAuth, async (req, res) => {
   try {
     const { q, chatId, limit } = req.query;
@@ -167,7 +242,6 @@ app.use((req, res) => {
   res.status(404).json({ error: 'Route not found' });
 });
 
-// ── Error handler ─────────────────────────────────────────────────────────────
 app.use((err, req, res, next) => {
   console.error('Server error:', err);
   res.status(500).json({ error: 'Internal server error' });
@@ -579,12 +653,9 @@ let currentChat  = { id: 'general', type: 'room', recipientId: null };
 let inChat       = false;
 let refreshInterval = null;
 
-// recipientOnline — true when the other person is connected to the server.
-// Driven by the global online-users broadcast, NOT room occupancy.
 let recipientOnline = false;
 let onlineUserIds   = new Set();
 
-// Encryption state
 let userPrivateKey = null;
 let userPublicKey  = null;
 let userPassword   = null;
@@ -627,10 +698,6 @@ const getSeverityColor = (s) => ({
   LOW:      colors.green
 }[s] || colors.yellow);
 
-/**
- * Sorted-pair canonical room ID — ensures opop↔rame and rame↔opop always
- * compute the same string, giving each pair its own private room.
- */
 const personalChatId = (a, b) => [a, b].sort().join('_');
 
 const checkServerHealth = async () => {
@@ -718,46 +785,48 @@ const showMyFingerprint = async () => {
 };
 
 // ── Search ────────────────────────────────────────────────────────────────────
+//
+// Two-path strategy:
+//
+//   personal chats  → GET /chat/:chatId/messages   (returns encrypted bundles)
+//                     decrypt each bundle client-side
+//                     filter by search term in memory
+//
+//   room / group    → GET /search  (server-side MongoDB $text search)
+//
+// This means /search always works for personal chats even though the server
+// never stores plaintext for those messages.
+//
+// Usage:
+//   /search <term>
+//   /search <term> --here            (current chat only)
+//   /search --sender rame
+//   /search --from 2026-03-20
+//   /search --to   2026-03-22
+//   /search <term> --type room|group
+//   /search <term> --limit 10
+//   /search --help
 
-/**
- * Search messages via GET /search.
- *
- * Flags (all optional):
- *   --sender <name>      filter by sender name
- *   --from   YYYY-MM-DD  earliest date
- *   --to     YYYY-MM-DD  latest date
- *   --here               restrict to current chat
- *   --type   room|group|personal
- *   --limit  N           max results (default 20)
- *
- * Plain words (not starting with --) become the search term.
- *
- * Examples:
- *   /search meeting
- *   /search meeting --here
- *   /search --sender rame --from 2026-03-20
- *   /search wassup --type room --limit 5
- */
 const searchMessages = async (args) => {
   if (!accessToken) { console.log('❌ You need to login first'); return; }
 
   if (!args.length || (args.length === 1 && args[0] === '--help')) {
     console.log('\n📋 SEARCH USAGE');
-    console.log('━'.repeat(50));
-    console.log('  /search <term>                   - full-text search');
-    console.log('  /search <term> --here            - search current chat only');
-    console.log('  /search <term> --sender <name>   - filter by sender');
-    console.log('  /search <term> --from YYYY-MM-DD - from date');
-    console.log('  /search <term> --to   YYYY-MM-DD - to date');
-    console.log('  /search <term> --type room|group|personal');
-    console.log('  /search <term> --limit N         - max results');
-    console.log('\n  Flags can be combined:');
-    console.log('  /search meeting --sender rame --from 2026-03-01 --here');
-    console.log('━'.repeat(50) + '\n');
+    console.log('━'.repeat(55));
+    console.log('  /search <term>                     full-text search');
+    console.log('  /search <term> --here              current chat only');
+    console.log('  /search <term> --sender <name>     filter by sender');
+    console.log('  /search <term> --from YYYY-MM-DD   from date');
+    console.log('  /search <term> --to   YYYY-MM-DD   to date');
+    console.log('  /search <term> --type room|group   by chat type');
+    console.log('  /search <term> --limit N           max results');
+    console.log('\n  Personal chats are decrypted locally — all messages searchable.');
+    console.log('  Room / group chats use server-side full-text index.');
+    console.log('━'.repeat(55) + '\n');
     return;
   }
 
-  // Parse args into flags and plain terms
+  // ── Parse args ──────────────────────────────────────────────────────────────
   const flags = {};
   const terms = [];
   let i = 0;
@@ -773,7 +842,89 @@ const searchMessages = async (args) => {
     }
   }
 
-  const query = terms.join(' ');
+  const query   = terms.join(' ');
+  const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  // Determine the effective chat context when --here is used
+  const hereChat = (flags.here && inChat && currentChat.id !== 'general') ? currentChat : null;
+
+  // Determine which path to take:
+  //   - if --here inside a personal chat  → client-side
+  //   - if --type personal                → client-side (but need chatId too; warn user)
+  //   - otherwise                         → server-side
+  const isPersonalSearch =
+    (hereChat && hereChat.type === 'personal') ||
+    flags.type === 'personal';
+
+  // ── PATH A: client-side decryption search (personal chats) ──────────────────
+  if (isPersonalSearch) {
+    if (!hereChat) {
+      console.log('❌ Client-side personal search requires --here (open the personal chat first).');
+      console.log('   Navigate into a personal chat, then run /search <term> --here');
+      return;
+    }
+
+    console.log(`\n🔍 Searching personal chat locally (decrypting messages)...`);
+
+    try {
+      const params = new URLSearchParams({ chatType: 'personal' });
+      if (flags.from) params.set('from', flags.from);
+      if (flags.to)   params.set('to',   flags.to);
+      if (flags.limit) params.set('limit', Math.min(parseInt(flags.limit) || 500, 1000));
+
+      const r = await axios.get(
+        `${BASE_URL}/chat/${hereChat.id}/messages?${params.toString()}`,
+        { headers: { Authorization: `Bearer ${accessToken}` } }
+      );
+
+      const rawMessages = r.data.messages || [];
+      const myId        = currentUser.id.toString();
+
+      console.log(`   Decrypting ${rawMessages.length} messages...`);
+
+      const results = [];
+
+      for (const msg of rawMessages) {
+        // Skip if sender filter is set and doesn't match
+        if (flags.sender &&
+            !msg.senderName.toLowerCase().includes(flags.sender.toLowerCase())) continue;
+
+        let plaintext = null;
+
+        if (msg.isEncrypted) {
+          const isMine   = msg.senderId === myId;
+          const rawBundle = isMine ? msg.encryptedContentForSender : msg.encryptedContent;
+
+          if (rawBundle) {
+            try {
+              const bundle = typeof rawBundle === 'string' ? JSON.parse(rawBundle) : rawBundle;
+              plaintext    = await decryptMessage(bundle);
+            } catch { /* bundle parse error — skip */ }
+          }
+        } else {
+          plaintext = msg.content;
+        }
+
+        if (!plaintext) continue;
+
+        // Apply text filter
+        if (query && !plaintext.toLowerCase().includes(query.toLowerCase())) continue;
+
+        results.push({ ...msg, plaintext });
+      }
+
+      _printSearchResults(results, query, flags, 'personal', true);
+    } catch (err) {
+      if (err.response?.status === 403)
+        console.log('❌ Access denied — you are not a participant of this chat.');
+      else
+        console.log('❌ Client-side search failed:', err.response?.data?.error || err.message);
+    }
+
+    return;
+  }
+
+  // ── PATH B: server-side $text search (room / group) ─────────────────────────
   const params = new URLSearchParams();
 
   if (query)         params.set('q',        query);
@@ -783,10 +934,9 @@ const searchMessages = async (args) => {
   if (flags.type)    params.set('chatType', flags.type);
   if (flags.limit)   params.set('limit',    flags.limit);
 
-  // --here: restrict to the currently open chat
-  if (flags.here && inChat && currentChat.id !== 'general') {
-    params.set('chatId',   currentChat.id);
-    params.set('chatType', currentChat.type);
+  if (hereChat) {
+    params.set('chatId',   hereChat.id);
+    params.set('chatType', hereChat.type);
   }
 
   if (![...params].length) {
@@ -799,48 +949,64 @@ const searchMessages = async (args) => {
     const r = await axios.get(`${BASE_URL}/search?${params.toString()}`,
       { headers: { Authorization: `Bearer ${accessToken}` } });
 
-    const { results, total, query: q } = r.data;
-
-    console.log('\n' + '━'.repeat(60));
-    if (q) console.log(`🔍 Results for "${q}" — ${total} found`);
-    else   console.log(`🔍 Search results — ${total} found`);
-
-    if (flags.sender) console.log(`   Sender : ${flags.sender}`);
-    if (flags.from)   console.log(`   From   : ${flags.from}`);
-    if (flags.to)     console.log(`   To     : ${flags.to}`);
-    if (flags.here)   console.log(`   Chat   : current chat only`);
-    if (flags.type)   console.log(`   Type   : ${flags.type}`);
-    console.log('━'.repeat(60));
-
-    if (!results.length) {
-      console.log('   No messages found.');
-    } else {
-      const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-      results.forEach((msg, idx) => {
-        // Bracket-highlight the matched term for easy scanning
-        const content = q
-          ? msg.content.replace(new RegExp(`(${escapeRegex(q)})`, 'gi'), '【$1】')
-          : msg.content;
-
-        const typeLabel =
-          msg.chatType === 'personal' ? '🔒 personal' :
-          msg.chatType === 'group'    ? '👥 group'    :
-                                        `💬 room`;
-
-        console.log(`\n   ${idx + 1}. [${msg.date}  ${msg.time}]  ${msg.sender}`);
-        console.log(`      ${content}`);
-        console.log(`      ${typeLabel}`);
-      });
-    }
-
-    console.log('\n' + '━'.repeat(60) + '\n');
+    _printSearchResults(r.data.results || [], query, flags, flags.type || 'all', false);
   } catch (err) {
     if (err.response?.status === 400)
       console.log('❌ ' + err.response.data.error);
     else
       console.log('❌ Search failed:', err.response?.data?.error || err.message);
   }
+};
+
+/**
+ * Shared result printer used by both search paths.
+ * `isLocal` = true means results already have a `plaintext` field (client-side path).
+ */
+const _printSearchResults = (results, query, flags, chatTypeLabel, isLocal) => {
+  const total  = results.length;
+  const limited = flags.limit ? results.slice(0, parseInt(flags.limit)) : results;
+  const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  console.log('\n' + '━'.repeat(60));
+
+  if (query) console.log(`🔍 Results for "${query}" — ${total} found`);
+  else       console.log(`🔍 Search results — ${total} found`);
+
+  if (flags.sender) console.log(`   Sender  : ${flags.sender}`);
+  if (flags.from)   console.log(`   From    : ${flags.from}`);
+  if (flags.to)     console.log(`   To      : ${flags.to}`);
+  if (flags.here)   console.log(`   Scope   : current chat`);
+  if (flags.type)   console.log(`   Type    : ${flags.type}`);
+  if (isLocal)      console.log(`   Method  : client-side (decrypted locally)`);
+
+  console.log('━'.repeat(60));
+
+  if (!limited.length) {
+    console.log('   No messages found.');
+  } else {
+    limited.forEach((msg, idx) => {
+      // Use decrypted plaintext for client-side results, content for server-side
+      const raw     = isLocal ? (msg.plaintext || '') : (msg.content || '');
+      const content = query
+        ? raw.replace(new RegExp(`(${escapeRegex(query)})`, 'gi'), '【$1】')
+        : raw;
+
+      const typeLabel =
+        (msg.chatType || chatTypeLabel) === 'personal' ? '🔒 personal' :
+        (msg.chatType || chatTypeLabel) === 'group'    ? '👥 group'    :
+                                                          '💬 room';
+
+      const sender = isLocal ? msg.senderName : msg.sender;
+      const date   = msg.date || new Date(msg.createdAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+      const time   = msg.time || new Date(msg.createdAt).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+
+      console.log(`\n   ${idx + 1}. [${date}  ${time}]  ${sender}`);
+      console.log(`      ${content}`);
+      console.log(`      ${typeLabel}`);
+    });
+  }
+
+  console.log('\n' + '━'.repeat(60) + '\n');
 };
 
 // ── Auth ──────────────────────────────────────────────────────────────────────
@@ -870,7 +1036,6 @@ const promptLogin = () => {
       try {
         const response = await axios.post(`${BASE_URL}/login`, { username, password });
 
-        // Store tokens FIRST — initEncryption needs accessToken
         token        = response.data.token;
         accessToken  = response.data.accessToken;
         refreshToken = response.data.refreshToken;
@@ -1224,7 +1389,6 @@ const startPersonalChat = (recipientId) => {
   if (!socket || !socket.connected) {
     connectWebSocket(true, canonicalId, 'personal');
   } else {
-    // message-history handler calls enterChat() — don't call it here
     socket.emit('join-chat', { chatId: canonicalId, chatType: 'personal' });
   }
 };
@@ -1249,13 +1413,10 @@ const joinGroupChat = (groupId) => {
   console.log(`\nJoining group chat: ${group.name}...`);
   if (!socket || !socket.connected) connectWebSocket(true, groupId, 'group');
   else socket.emit('join-chat', { chatId: groupId, chatType: 'group' });
-  // message-history handler calls enterChat()
 };
 
 const enterChat = () => {
   inChat = true;
-  // Set recipientOnline from global presence without printing — the
-  // ⏳ notice is printed by message-history after history has loaded.
   if (currentChat.type === 'personal' && currentChat.recipientId) {
     recipientOnline = onlineUserIds.has(currentChat.recipientId.toString());
   } else {
@@ -1264,6 +1425,162 @@ const enterChat = () => {
   rl.setPrompt(`${currentUser.username}@${currentRoom}${currentChat.type === 'personal' ? ' 🔒' : ''}> `);
   rl.prompt();
 };
+
+const shareFile = async (filePath) => {
+  if (!accessToken) {
+    console.log('❌ You need to login first');
+    return;
+  }
+  
+  const fs = await import('fs');
+  const path = await import('path');
+  
+  // Check if file exists
+  if (!fs.existsSync(filePath)) {
+    console.log(`❌ File not found: ${filePath}`);
+    return;
+  }
+  
+  const fileName = path.basename(filePath);
+  const fileStats = fs.statSync(filePath);
+  const fileSize = fileStats.size;
+  
+  console.log(`📁 Reading file: ${fileName} (${formatFileSize(fileSize)})`);
+  
+  // Read file
+  const fileBuffer = fs.readFileSync(filePath);
+  
+  // Create form data
+  const formData = new FormData();
+  formData.append('file', new Blob([fileBuffer]), fileName);
+  formData.append('chatId', currentChat.id);
+  formData.append('chatType', currentChat.type);
+  
+  console.log('🔄 Uploading to server...');
+  
+  try {
+    const response = await axios.post(`${BASE_URL}/files/upload`, formData, {
+      headers: {
+        'Authorization': `Bearer ${accessToken}`,
+        'Content-Type': 'multipart/form-data'
+      }
+    });
+    
+    const { shareCode, fileName: savedName, fileSize: savedSize } = response.data.data;
+    
+    console.log(`✅ File uploaded successfully!`);
+    console.log(`📎 Share code: ${shareCode}`);
+    console.log(`💬 Share with others: /download ${shareCode}`);
+    
+    // Send WebSocket notification
+    if (socket && socket.connected) {
+      socket.emit('share-file', {
+        chatId: currentChat.id,
+        chatType: currentChat.type,
+        fileId: response.data.data.fileId,
+        shareCode: shareCode,
+        fileName: savedName,
+        fileSize: savedSize
+      });
+    }
+    
+  } catch (err) {
+    console.log('❌ Upload failed:', err.response?.data?.error || err.message);
+  }
+};
+
+const downloadFile = async (shareCode) => {
+  if (!accessToken) {
+    console.log('❌ You need to login first');
+    return;
+  }
+  
+  console.log(`🔍 Fetching file info...`);
+  
+  try {
+    // Get file info first
+    const infoRes = await axios.get(`${BASE_URL}/files/info/${shareCode}`, {
+      headers: { Authorization: `Bearer ${accessToken}` }
+    });
+    
+    const file = infoRes.data.data;
+    console.log(`📥 Downloading "${file.fileName}" (${file.fileSize})...`);
+    
+    // Download file
+    const response = await axios.get(`${BASE_URL}/files/download/${shareCode}`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+      responseType: 'arraybuffer'
+    });
+    
+    // Save to disk
+    const fs = await import('fs');
+    const path = await import('path');
+    
+    const downloadsDir = path.join(process.cwd(), 'downloads');
+    if (!fs.existsSync(downloadsDir)) {
+      fs.mkdirSync(downloadsDir);
+    }
+    
+    const filePath = path.join(downloadsDir, file.fileName);
+    fs.writeFileSync(filePath, Buffer.from(response.data));
+    
+    console.log(`✅ Download complete!`);
+    console.log(`📁 Saved to: ${filePath}`);
+    
+  } catch (err) {
+    console.log('❌ Download failed:', err.response?.data?.error || err.message);
+  }
+};
+
+const listFiles = async () => {
+  if (!accessToken) {
+    console.log('❌ You need to login first');
+    return;
+  }
+  
+  try {
+    const response = await axios.get(`${BASE_URL}/files/chat/${currentChat.id}/${currentChat.type}`, {
+      headers: { Authorization: `Bearer ${accessToken}` }
+    });
+    
+    const files = response.data.data;
+    
+    if (files.length === 0) {
+      console.log('📁 No files shared in this chat');
+      return;
+    }
+    
+    console.log('\n' + '━'.repeat(60));
+    console.log('📁 SHARED FILES IN THIS CHAT');
+    console.log('━'.repeat(60));
+    
+    files.forEach((file, index) => {
+      console.log(`\n${index + 1}. ${file.icon} ${file.fileName}`);
+      console.log(`   Size: ${file.fileSize} | Downloads: ${file.downloadCount}`);
+      console.log(`   Shared by: ${file.uploadedBy} on ${new Date(file.uploadedAt).toLocaleString()}`);
+      console.log(`   Code: ${file.shareCode}`);
+    });
+    
+    console.log('\n' + '━'.repeat(60));
+    console.log('Commands:');
+    console.log('  /download <code>  - Download a file');
+    console.log('  /share <path>     - Share a file');
+    console.log('━'.repeat(60) + '\n');
+    
+  } catch (err) {
+    console.log('❌ Failed to list files:', err.response?.data?.error || err.message);
+  }
+};
+
+const formatFileSize = (bytes) => {
+  if (bytes === 0) return '0 Bytes';
+  const k = 1024;
+  const sizes = ['Bytes', 'KB', 'MB', 'GB'];
+  const i = Math.floor(Math.log(bytes) / Math.log(k));
+  return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+};
+
+
 
 // ── WebSocket ─────────────────────────────────────────────────────────────────
 
@@ -1293,12 +1610,6 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     }
   });
 
-  // ── History ─────────────────────────────────────────────────────────────────
-  //
-  // For encrypted messages:
-  //   - I sent it  → decrypt encryptedContentForSender (our copy)
-  //   - I received → decrypt encryptedContent           (recipient = us)
-
   socket.on('message-history', async ({ messages }) => {
     if (messages.length > 0) {
       console.log('\n📜 Previous messages:');
@@ -1316,12 +1627,12 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
               const bundle    = typeof rawBundle === 'string' ? JSON.parse(rawBundle) : rawBundle;
               const decrypted = await decryptMessage(bundle);
               if (decrypted) console.log(`[${time}] ${sender}: ${decrypted}`);
-              else           console.log(`[${time}] ${sender}: [🔒 key mismatch — message from before key change]`);
+              else           console.log(`[${time}] ${sender}: [🔒 key mismatch]`);
             } catch {
               console.log(`[${time}] ${sender}: [🔒 could not parse bundle]`);
             }
           } else {
-            console.log(`[${time}] ${sender}: [🔒 no decryptable copy — sent before history fix]`);
+            console.log(`[${time}] ${sender}: [🔒 no decryptable copy]`);
           }
         } else {
           console.log(`[${time}] ${sender}: ${msg.content || ''}`);
@@ -1333,7 +1644,6 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
       console.log('No previous messages in this chat');
     }
 
-    // Print the recipient-offline notice AFTER history so ordering is correct
     if (currentChat.type === 'personal' && currentChat.recipientId && !recipientOnline) {
       const name = availablePersonalChats.find(u => u.id === currentChat.recipientId)?.name || 'The other person';
       console.log(`⏳ ${name} is not online yet. You can send messages once they connect.`);
@@ -1341,8 +1651,6 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
 
     enterChat();
   });
-
-  // ── Global presence ───────────────────────────────────────────────────────
 
   socket.on('online-users', (users) => {
     onlineUserIds = new Set(users.map(u => u.id?.toString()));
@@ -1368,13 +1676,9 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     }
   });
 
-  // ── Incoming messages ─────────────────────────────────────────────────────
-
   socket.on('new-message', async (data) => {
     if (!inChat) return;
-    // Skip our own messages
     if (data.from === currentUser.id || data.from === currentUser._id?.toString()) return;
-    // Skip messages from a different conversation (cross-chat bleed via user: room)
     if (data.chatId && data.chatId !== currentChat.id) return;
 
     const username = data.fromUsername || data.senderName || 'Unknown';
@@ -1392,14 +1696,11 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     }
   });
 
-  // Delivery confirmation for our own encrypted messages
   socket.on('message-sent', (data) => {
     if (!inChat) return;
     const time = new Date(data.createdAt).toLocaleTimeString();
     printMessage(`[${time}] 🔒 You: [delivered ✓]`);
   });
-
-  // ── Security alerts ───────────────────────────────────────────────────────
 
   socket.on('security-alert', (alert) => {
     console.log('\n' + '🔐'.repeat(20));
@@ -1411,9 +1712,9 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     console.log(`${iconMap[alert.type] || '🔐'} ${sColor}${alert.title || alert.type}${colors.reset}`);
     console.log('🔐'.repeat(20));
     console.log(alert.message || '');
-    if (alert.details?.device)              console.log(`\n💻 Device: ${alert.details.device}`);
-    if (alert.details?.location)            console.log(`📍 Location: ${alert.details.location}`);
-    if (alert.details?.ip)                  console.log(`🌍 IP: ${alert.details.ip}`);
+    if (alert.details?.device)                  console.log(`\n💻 Device: ${alert.details.device}`);
+    if (alert.details?.location)                console.log(`📍 Location: ${alert.details.location}`);
+    if (alert.details?.ip)                      console.log(`🌍 IP: ${alert.details.ip}`);
     if (alert.details?.riskScore !== undefined) console.log(`📊 Risk: ${alert.details.riskScore}/100`);
     if (alert.timestamp) console.log(`🕐 ${new Date(alert.timestamp).toLocaleString()}`);
     if (alert.actions?.length) {
@@ -1463,7 +1764,6 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
   socket.on('joined-chat', (data) => { if (inChat) printMessage(`\n✅ ${data.message}`); });
 
   socket.on('chat-users', (users) => {
-    // Informational only — presence is driven by online-users
     if (inChat && users.length > 0)
       printMessage(`\n👥 In this room: ${users.map(u => u.username).join(', ')}`);
   });
@@ -1482,6 +1782,12 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     }
   });
 
+  socket.on('file-shared', (data) => {
+    if (inChat && data.from !== currentUser.id) {
+      printMessage(`📎 ${data.fromUsername} shared "${data.fileName}" (${data.fileSize})`);
+      printMessage(`   Download with: /download ${data.shareCode}`);
+    }
+  });
   socket.on('disconnect', () => {
     console.log('\n❌ Disconnected from server');
     if (inChat) { inChat = false; showAuthenticatedMenu(); } else menu();
@@ -1495,7 +1801,6 @@ rl.on('line', async (input) => {
   if (input.startsWith('/')) { await handleCommand(input); return; }
   if (!input.trim()) { rl.prompt(); return; }
 
-  // Block sending in personal chat until recipient is online
   if (currentChat.type === 'personal' && !recipientOnline) {
     printMessage(`⏳ Can't send yet — waiting for the other person to connect.`);
     rl.prompt();
@@ -1629,14 +1934,21 @@ const handleCommand = async (command) => {
       console.log('  /fingerprint              - Your encryption fingerprint');
       console.log('  /verify <id> <fp>         - Verify contact fingerprint');
       console.log('\n🔍 SEARCH:');
-      console.log('  /search <term>            - Full-text search');
-      console.log('  /search <term> --here     - Search current chat only');
+      console.log('  /search <term>            - Full-text search (room/group)');
+      console.log('  /search <term> --here     - Search current chat');
+      console.log('                              (personal: decrypts locally)');
       console.log('  /search --sender <name>   - Search by sender');
       console.log('  /search --from YYYY-MM-DD - Search from date');
       console.log('  /search --to   YYYY-MM-DD - Search to date');
       console.log('  /search --type room|group - Search by chat type');
       console.log('  /search --limit N         - Max results');
       console.log('  /search --help            - Full search usage');
+      
+      console.log('\n🔐 File sharing and download:');
+      console.log('  /share                    - Shares files');
+      console.log('  /download                 - Download files');
+      console.log('  /files                    - list all the files');
+      
       console.log('\n🔐 SESSION:');
       console.log('  /devices                  - Active sessions');
       console.log('  /devices details <id>     - Session details');
@@ -1700,7 +2012,6 @@ const handleCommand = async (command) => {
       else await verifyContact(parts[1], parts.slice(2).join(' '));
       break;
 
-    // ── Search ────────────────────────────────────────────────────────────────
     case '/search':
       await searchMessages(parts.slice(1));
       break;
@@ -1803,6 +2114,26 @@ const handleCommand = async (command) => {
 
     case '/quit':
       console.log('👋 Goodbye!'); cleanup(); process.exit(0); break;
+
+    case '/share':
+      if (parts.length < 2) {
+        console.log('❌ Usage: /share <filepath>');
+      } else {
+        await shareFile(parts[1]);
+      }
+      break;
+    
+    case '/download':
+      if (parts.length < 2) {
+        console.log('❌ Usage: /download <shareCode>');
+      } else {
+        await downloadFile(parts[1]);
+      }
+      break;
+    
+    case '/files':
+      await listFiles();
+      break;
 
     default:
       console.log('❌ Unknown command. Type /help for available commands.');
@@ -2379,7 +2710,65 @@ class ChatDatabase
   }
 }
 
-export default new ChatDatabase();import { Server } from 'socket.io';
+export default new ChatDatabase();// src/config/file.config.js
+export const fileConfig = {
+  // Storage limits
+  maxFileSize: 100 * 1024 * 1024, // 100 MB
+  maxTotalStoragePerUser: 500 * 1024 * 1024, // 500 MB
+  maxFilesPerUpload: 5,
+  maxDailyUploads: 50,
+  
+  // File expiration
+  fileExpirationDays: 7,
+  
+  // Allowed file types
+  allowedMimeTypes: {
+    // Images
+    'image/jpeg': ['.jpg', '.jpeg'],
+    'image/png': ['.png'],
+    'image/gif': ['.gif'],
+    'image/webp': ['.webp'],
+    
+    // Documents
+    'application/pdf': ['.pdf'],
+    'text/plain': ['.txt', '.log'],
+    'application/msword': ['.doc'],
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['.docx'],
+    
+    // Code files
+    'text/javascript': ['.js'],
+    'text/x-python': ['.py'],
+    'text/html': ['.html', '.htm'],
+    'text/css': ['.css'],
+    'application/json': ['.json'],
+    
+    // Archives
+    'application/zip': ['.zip'],
+    'application/x-gzip': ['.gz', '.tgz'],
+    'application/x-rar-compressed': ['.rar']
+  },
+  
+  // Blocked file types (security)
+  blockedMimeTypes: [
+    'application/x-msdownload',  // .exe
+    'application/x-sh',          // .sh
+    'application/x-bat',         // .bat
+    'application/x-msi',         // .msi
+    'application/x-executable',  // executables
+    'text/x-shellscript'         // shell scripts
+  ],
+  
+  // Storage paths
+  uploadPath: process.env.FILE_UPLOAD_PATH || './uploads',
+  tempPath: process.env.FILE_TEMP_PATH || './uploads/temp',
+  
+  // Thumbnail settings
+  thumbnailSizes: {
+    small: { width: 100, height: 100 },
+    medium: { width: 300, height: 300 },
+    large: { width: 800, height: 800 }
+  }
+};import { Server } from 'socket.io';
 import authService from '../modules/auth/auth.service.js';
 import messageRepository from '../modules/message/message.repository.js';
 import rateLimiter from '../middleware/rate-limiter.js';
@@ -2889,6 +3278,28 @@ class SocketServer {
 
       this.connectedUsers.delete(socket.userId);
       this.broadcastOnlineUsers();
+    });
+
+    // In socket.js - add file share event handler
+    socket.on('share-file', async (data) => {
+      try {
+        const { chatId, chatType, fileId, shareCode, fileName, fileSize } = data;
+        
+        // Broadcast file share notification to room
+        this.io.to(`${chatType}:${chatId}`).emit('file-shared', {
+          from: socket.userId,
+          fromUsername: socket.username,
+          fileId,
+          shareCode,
+          fileName,
+          fileSize,
+          chatId,
+          chatType,
+          timestamp: new Date()
+        });
+      } catch (err) {
+        socket.emit('error', { message: 'Failed to share file: ' + err.message });
+      }
     });
   }
 
@@ -4264,7 +4675,109 @@ class EncryptionService {
   }
 }
 
-export default new EncryptionService();// src/utils/device.utils.js
+export default new EncryptionService();// src/services/storage.service.js
+import fs from 'fs/promises';
+import path from 'path';
+import { fileConfig } from '../config/file.config.js';
+import fileUtils from '../utils/file.utils.js';
+
+class StorageService {
+  constructor() {
+    this.uploadPath = fileConfig.uploadPath;
+    this.tempPath = fileConfig.tempPath;
+    this.ensureDirectories();
+  }
+
+  async ensureDirectories() {
+    try {
+      await fs.mkdir(this.uploadPath, { recursive: true });
+      await fs.mkdir(this.tempPath, { recursive: true });
+    } catch (error) {
+      console.error('Error creating directories:', error);
+    }
+  }
+
+  async saveFile(fileBuffer, fileId, originalName) {
+    try {
+      const storagePath = fileUtils.getStoragePath(fileId, originalName);
+      const fullPath = path.join(this.uploadPath, storagePath);
+      
+      // Ensure directory exists
+      await fs.mkdir(path.dirname(fullPath), { recursive: true });
+      
+      // Save file
+      await fs.writeFile(fullPath, fileBuffer);
+      
+      console.log(`✅ File saved: ${fullPath}`);
+      return storagePath;
+    } catch (error) {
+      console.error('Error saving file:', error);
+      throw error;
+    }
+  }
+
+  async getFile(storagePath) {
+    try {
+      const fullPath = path.join(this.uploadPath, storagePath);
+      const fileBuffer = await fs.readFile(fullPath);
+      return fileBuffer;
+    } catch (error) {
+      console.error('Error reading file:', error);
+      throw error;
+    }
+  }
+
+  async deleteFile(storagePath) {
+    try {
+      const fullPath = path.join(this.uploadPath, storagePath);
+      await fs.unlink(fullPath);
+      console.log(`✅ File deleted: ${fullPath}`);
+    } catch (error) {
+      console.error('Error deleting file:', error);
+    }
+  }
+
+  async fileExists(storagePath) {
+    try {
+      const fullPath = path.join(this.uploadPath, storagePath);
+      await fs.access(fullPath);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async getFileStats(storagePath) {
+    try {
+      const fullPath = path.join(this.uploadPath, storagePath);
+      const stats = await fs.stat(fullPath);
+      return stats;
+    } catch (error) {
+      console.error('Error getting file stats:', error);
+      return null;
+    }
+  }
+
+  async cleanupTempFiles() {
+    try {
+      const files = await fs.readdir(this.tempPath);
+      const now = Date.now();
+      const oneHourAgo = now - 60 * 60 * 1000;
+      
+      for (const file of files) {
+        const filePath = path.join(this.tempPath, file);
+        const stats = await fs.stat(filePath);
+        if (stats.mtimeMs < oneHourAgo) {
+          await fs.unlink(filePath);
+        }
+      }
+    } catch (error) {
+      console.error('Error cleaning temp files:', error);
+    }
+  }
+}
+
+export default new StorageService();// src/utils/device.utils.js
 import { UAParser } from 'ua-parser-js';
 
 class DeviceUtils {
@@ -4515,7 +5028,148 @@ ${icon} ${name}${current}
   }
 }
 
-export default new DeviceUtils();import FingerprintJS from '@fingerprintjs/fingerprintjs';
+export default new DeviceUtils();// src/utils/file.utils.js
+import crypto from 'crypto';
+import path from 'path';
+import { fileConfig } from '../config/file.config.js';
+
+class FileUtils {
+  /**
+   * Generate unique file ID
+   */
+  generateFileId() {
+    return crypto.randomBytes(12).toString('hex');
+  }
+
+  /**
+   * Generate secure share code
+   */
+  generateShareCode() {
+    return crypto.randomBytes(8).toString('hex');
+  }
+
+  /**
+   * Get file extension from mimetype
+   */
+  getExtension(mimeType) {
+    const extensions = fileConfig.allowedMimeTypes[mimeType];
+    return extensions ? extensions[0] : '';
+  }
+
+  /**
+   * Format file size for display
+   */
+  formatFileSize(bytes) {
+    if (bytes === 0) return '0 Bytes';
+    const k = 1024;
+    const sizes = ['Bytes', 'KB', 'MB', 'GB'];
+    const i = Math.floor(Math.log(bytes) / Math.log(k));
+    return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+  }
+
+  /**
+   * Validate file type
+   */
+  isValidFileType(mimeType) {
+    // Check blocked types first
+    if (fileConfig.blockedMimeTypes.includes(mimeType)) {
+      return false;
+    }
+    // Check allowed types
+    return !!fileConfig.allowedMimeTypes[mimeType];
+  }
+
+  /**
+   * Validate file size
+   */
+  isValidFileSize(size) {
+    return size <= fileConfig.maxFileSize;
+  }
+
+  /**
+   * Get file preview (first N lines for text files)
+   */
+  async getTextPreview(buffer, maxLines = 20) {
+    const text = buffer.toString('utf8');
+    const lines = text.split('\n').slice(0, maxLines);
+    return lines.join('\n');
+  }
+
+  /**
+   * Generate ASCII art preview for images
+   * (Simplified version - you can use libraries like 'ascii-art' for better results)
+   */
+  async getImagePreview(buffer, width = 60) {
+    // This is a simplified placeholder
+    // For production, use libraries like 'sharp' + 'ascii-art'
+    const size = buffer.length;
+    const rows = 10;
+    const cols = 40;
+    
+    let ascii = '';
+    for (let i = 0; i < rows; i++) {
+      ascii += '░'.repeat(cols) + '\n';
+    }
+    
+    return {
+      ascii,
+      info: {
+        size: this.formatFileSize(size),
+        dimensions: 'Unknown'
+      }
+    };
+  }
+
+  /**
+   * Get file type category
+   */
+  getFileCategory(mimeType) {
+    if (mimeType.startsWith('image/')) return 'image';
+    if (mimeType === 'application/pdf') return 'pdf';
+    if (mimeType.startsWith('text/')) return 'text';
+    if (mimeType.includes('javascript') || mimeType.includes('python') || mimeType.includes('html')) return 'code';
+    if (mimeType.includes('zip') || mimeType.includes('gzip') || mimeType.includes('rar')) return 'archive';
+    return 'document';
+  }
+
+  /**
+   * Get icon for file type
+   */
+  getFileIcon(mimeType) {
+    const category = this.getFileCategory(mimeType);
+    const icons = {
+      image: '🖼️',
+      pdf: '📄',
+      text: '📝',
+      code: '💻',
+      archive: '📦',
+      document: '📎'
+    };
+    return icons[category] || '📁';
+  }
+
+  /**
+   * Sanitize filename
+   */
+  sanitizeFilename(filename) {
+    return filename
+      .replace(/[^a-zA-Z0-9.-]/g, '_')
+      .replace(/_+/g, '_');
+  }
+
+  /**
+   * Generate file path
+   */
+  getStoragePath(fileId, originalName) {
+    const date = new Date();
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, '0');
+    const ext = path.extname(originalName);
+    return `${year}/${month}/${fileId}${ext}`;
+  }
+}
+
+export default new FileUtils();import FingerprintJS from '@fingerprintjs/fingerprintjs';
 
 class FingerprintUtils {
   constructor()
@@ -6057,7 +6711,498 @@ export const verify = async (req, res) => {
 
 // Default export for backward compatibility
 const encryptionController = { initEncryption, encrypt, decrypt, getFingerprint, verify };
-export default encryptionController;class Message
+export default encryptionController;// src/modules/files/file.controller.js
+import fileService from './file.service.js';
+import multer from 'multer';
+
+const upload = multer({ storage: multer.memoryStorage() });
+
+export const uploadFile = [
+  upload.single('file'),
+  async (req, res) => {
+    try {
+      if (!req.file) {
+        return res.status(400).json({ error: 'No file uploaded' });
+      }
+      
+      const chat = {
+        id: req.body.chatId,
+        type: req.body.chatType
+      };
+      
+      const result = await fileService.uploadFile(req.file, req.user, chat);
+      
+      res.json({
+        success: true,
+        message: 'File uploaded successfully',
+        data: result
+      });
+    } catch (error) {
+      console.error('Upload error:', error);
+      res.status(400).json({ error: error.message });
+    }
+  }
+];
+
+export const downloadFile = async (req, res) => {
+  try {
+    const { shareCode } = req.params;
+    const userId = req.user.id;
+    
+    const { file, buffer } = await fileService.downloadFile(shareCode, userId);
+    
+    res.setHeader('Content-Type', file.mimeType);
+    res.setHeader('Content-Disposition', `attachment; filename="${file.fileName}"`);
+    res.setHeader('Content-Length', file.fileSize);
+    
+    res.send(buffer);
+  } catch (error) {
+    console.error('Download error:', error);
+    res.status(404).json({ error: error.message });
+  }
+};
+
+export const getFileInfo = async (req, res) => {
+  try {
+    const { shareCode } = req.params;
+    const file = await fileService.getFileByShareCode(shareCode);
+    
+    res.json({
+      success: true,
+      data: {
+        fileId: file.fileId,
+        fileName: file.fileName,
+        fileSize: file.formattedSize,
+        mimeType: file.mimeType,
+        uploadedBy: file.uploadedBy,
+        uploadedAt: file.uploadedAt,
+        expiresAt: file.expiresAt,
+        downloadCount: file.downloadCount
+      }
+    });
+  } catch (error) {
+    console.error('File info error:', error);
+    res.status(404).json({ error: error.message });
+  }
+};
+
+export const getFilePreview = async (req, res) => {
+  try {
+    const { fileId } = req.params;
+    const userId = req.user.id;
+    
+    const preview = await fileService.getFilePreview(fileId, userId);
+    
+    res.json({
+      success: true,
+      data: preview
+    });
+  } catch (error) {
+    console.error('Preview error:', error);
+    res.status(404).json({ error: error.message });
+  }
+};
+
+export const getChatFiles = async (req, res) => {
+  try {
+    const { chatId, chatType } = req.params;
+    const limit = parseInt(req.query.limit) || 20;
+    
+    const files = await fileService.getChatFiles(chatId, chatType, limit);
+    
+    res.json({
+      success: true,
+      data: files.map(f => ({
+        fileId: f.fileId,
+        shareCode: f.shareCode,
+        fileName: f.fileName,
+        fileSize: f.formattedSize,
+        icon: f.icon,
+        uploadedBy: f.uploadedBy,
+        uploadedAt: f.uploadedAt,
+        downloadCount: f.downloadCount
+      }))
+    });
+  } catch (error) {
+    console.error('Get chat files error:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+export const getUserFiles = async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const limit = parseInt(req.query.limit) || 20;
+    
+    const files = await fileService.getUserFiles(userId, limit);
+    
+    res.json({
+      success: true,
+      data: files
+    });
+  } catch (error) {
+    console.error('Get user files error:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+export const deleteFile = async (req, res) => {
+  try {
+    const { fileId } = req.params;
+    const userId = req.user.id;
+    
+    await fileService.deleteFile(fileId, userId);
+    
+    res.json({
+      success: true,
+      message: 'File deleted successfully'
+    });
+  } catch (error) {
+    console.error('Delete file error:', error);
+    res.status(400).json({ error: error.message });
+  }
+};// src/modules/files/file.model.js
+class File {
+  static validate(fileData) {
+    if (!fileData.fileName) {
+      throw new Error('File name is required');
+    }
+    if (!fileData.fileSize || fileData.fileSize <= 0) {
+      throw new Error('Invalid file size');
+    }
+    if (!fileData.mimeType) {
+      throw new Error('MIME type is required');
+    }
+    if (!fileData.userId) {
+      throw new Error('User ID is required');
+    }
+    if (!fileData.chatId) {
+      throw new Error('Chat ID is required');
+    }
+    return true;
+  }
+
+  static toResponse(file) {
+    return {
+      fileId: file.fileId,
+      shareCode: file.shareCode,
+      fileName: file.fileName,
+      originalName: file.originalName,
+      fileSize: file.fileSize,
+      formattedSize: file.formattedSize,
+      mimeType: file.mimeType,
+      fileType: file.fileType,
+      icon: file.icon,
+      uploadedBy: file.uploadedBy,
+      uploadedAt: file.uploadedAt,
+      expiresAt: file.expiresAt,
+      downloadCount: file.downloadCount,
+      chatId: file.chatId,
+      chatType: file.chatType,
+      metadata: file.metadata
+    };
+  }
+}
+
+export default File;// src/modules/files/file.repository.js
+import db from '../../config/db.js';
+import File from './file.model.js';
+import { ObjectId } from 'mongodb';
+import fileUtils from '../../utils/file.utils.js';
+
+class FileRepository {
+  constructor() {
+    this.getCollection = () => {
+      if (!db.db) {
+        throw new Error('Database not connected');
+      }
+      return db.db.collection('files');
+    };
+  }
+
+  async create(fileData) {
+    try {
+      console.log('📁 Creating file record:', fileData.fileName);
+      
+      File.validate(fileData);
+      
+      const file = {
+        ...fileData,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        isDeleted: false
+      };
+      
+      const result = await this.getCollection().insertOne(file);
+      console.log('✅ File record created:', result.insertedId);
+      
+      return {
+        _id: result.insertedId,
+        ...file
+      };
+    } catch (error) {
+      console.error('Error creating file record:', error);
+      throw error;
+    }
+  }
+
+  async findByFileId(fileId) {
+    try {
+      return await this.getCollection().findOne({ fileId, isDeleted: false });
+    } catch (error) {
+      console.error('Error finding file:', error);
+      return null;
+    }
+  }
+
+  async findByShareCode(shareCode) {
+    try {
+      return await this.getCollection().findOne({ shareCode, isDeleted: false });
+    } catch (error) {
+      console.error('Error finding file by share code:', error);
+      return null;
+    }
+  }
+
+  async findFilesByChat(chatId, chatType, limit = 50) {
+    try {
+      return await this.getCollection()
+        .find({
+          chatId,
+          chatType,
+          isDeleted: false,
+          expiresAt: { $gt: new Date() }
+        })
+        .sort({ createdAt: -1 })
+        .limit(limit)
+        .toArray();
+    } catch (error) {
+      console.error('Error finding files by chat:', error);
+      return [];
+    }
+  }
+
+  async findFilesByUser(userId, limit = 50) {
+    try {
+      return await this.getCollection()
+        .find({
+          userId: new ObjectId(userId),
+          isDeleted: false
+        })
+        .sort({ createdAt: -1 })
+        .limit(limit)
+        .toArray();
+    } catch (error) {
+      console.error('Error finding files by user:', error);
+      return [];
+    }
+  }
+
+  async incrementDownloadCount(fileId) {
+    try {
+      const result = await this.getCollection().updateOne(
+        { fileId },
+        { $inc: { downloadCount: 1 }, $set: { lastDownloadedAt: new Date() } }
+      );
+      return result.modifiedCount > 0;
+    } catch (error) {
+      console.error('Error incrementing download count:', error);
+      return false;
+    }
+  }
+
+  async deleteFile(fileId, userId) {
+    try {
+      const result = await this.getCollection().updateOne(
+        { fileId, userId: new ObjectId(userId) },
+        { $set: { isDeleted: true, deletedAt: new Date() } }
+      );
+      return result.modifiedCount > 0;
+    } catch (error) {
+      console.error('Error deleting file:', error);
+      return false;
+    }
+  }
+
+  async deleteExpiredFiles() {
+    try {
+      const result = await this.getCollection().updateMany(
+        { expiresAt: { $lt: new Date() }, isDeleted: false },
+        { $set: { isDeleted: true, deletedAt: new Date() } }
+      );
+      return result.modifiedCount;
+    } catch (error) {
+      console.error('Error deleting expired files:', error);
+      return 0;
+    }
+  }
+}
+
+export default new FileRepository();// src/modules/files/file.service.js
+import fileRepository from './file.repository.js';
+import storageService from '../../services/storage.service.js';
+import fileUtils from '../../utils/file.utils.js';
+import { fileConfig } from '../../config/file.config.js';
+
+class FileService {
+  async uploadFile(fileData, user, chat) {
+    try {
+      const { buffer, originalname, mimetype, size } = fileData;
+      
+      // Validate file
+      if (!fileUtils.isValidFileType(mimetype)) {
+        throw new Error('File type not allowed');
+      }
+      
+      if (!fileUtils.isValidFileSize(size)) {
+        throw new Error(`File too large. Max size: ${fileUtils.formatFileSize(fileConfig.maxFileSize)}`);
+      }
+      
+      // Generate IDs
+      const fileId = fileUtils.generateFileId();
+      const shareCode = fileUtils.generateShareCode();
+      
+      // Save to storage
+      const storagePath = await storageService.saveFile(buffer, fileId, originalname);
+      
+      // Calculate expiry date
+      const expiresAt = new Date();
+      expiresAt.setDate(expiresAt.getDate() + fileConfig.fileExpirationDays);
+      
+      // Create database record
+      const fileRecord = await fileRepository.create({
+        fileId,
+        shareCode,
+        fileName: fileUtils.sanitizeFilename(originalname),
+        originalName: originalname,
+        fileSize: size,
+        formattedSize: fileUtils.formatFileSize(size),
+        mimeType: mimetype,
+        fileType: fileUtils.getFileCategory(mimetype),
+        icon: fileUtils.getFileIcon(mimetype),
+        storagePath,
+        userId: user.id,
+        uploadedBy: user.username,
+        uploadedAt: new Date(),
+        expiresAt,
+        chatId: chat.id,
+        chatType: chat.type,
+        downloadCount: 0,
+        metadata: {
+          hasPreview: mimetype.startsWith('text/') || mimetype === 'application/pdf',
+          fileExtension: fileUtils.getExtension(mimetype)
+        }
+      });
+      
+      return {
+        fileId,
+        shareCode,
+        fileName: fileRecord.fileName,
+        fileSize: fileRecord.formattedSize,
+        mimeType,
+        expiresAt
+      };
+    } catch (error) {
+      console.error('Error uploading file:', error);
+      throw error;
+    }
+  }
+  
+  async getFileByShareCode(shareCode) {
+    const file = await fileRepository.findByShareCode(shareCode);
+    
+    if (!file) {
+      throw new Error('File not found or expired');
+    }
+    
+    if (file.expiresAt < new Date()) {
+      throw new Error('File has expired');
+    }
+    
+    return file;
+  }
+  
+  async downloadFile(shareCode, userId) {
+    const file = await this.getFileByShareCode(shareCode);
+    
+    // Check permissions (only chat participants)
+    // This should be checked by the controller
+    
+    // Get file buffer
+    const fileBuffer = await storageService.getFile(file.storagePath);
+    
+    // Increment download count
+    await fileRepository.incrementDownloadCount(file.fileId);
+    
+    return {
+      file,
+      buffer: fileBuffer
+    };
+  }
+  
+  async getFilePreview(fileId, userId) {
+    const file = await fileRepository.findByFileId(fileId);
+    
+    if (!file) {
+      throw new Error('File not found');
+    }
+    
+    const fileBuffer = await storageService.getFile(file.storagePath);
+    
+    let preview = null;
+    
+    if (file.mimeType.startsWith('text/')) {
+      const text = await fileUtils.getTextPreview(fileBuffer);
+      preview = {
+        type: 'text',
+        content: text,
+        lines: text.split('\n').length
+      };
+    } else if (file.mimeType.startsWith('image/')) {
+      const asciiPreview = await fileUtils.getImagePreview(fileBuffer);
+      preview = {
+        type: 'image',
+        ...asciiPreview
+      };
+    }
+    
+    return {
+      file,
+      preview
+    };
+  }
+  
+  async getChatFiles(chatId, chatType, limit = 20) {
+    return await fileRepository.findFilesByChat(chatId, chatType, limit);
+  }
+  
+  async getUserFiles(userId, limit = 20) {
+    return await fileRepository.findFilesByUser(userId, limit);
+  }
+  
+  async deleteFile(fileId, userId) {
+    const file = await fileRepository.findByFileId(fileId);
+    
+    if (!file) {
+      throw new Error('File not found');
+    }
+    
+    if (file.userId.toString() !== userId.toString()) {
+      throw new Error('Not authorized to delete this file');
+    }
+    
+    const deleted = await fileRepository.deleteFile(fileId, userId);
+    
+    if (deleted) {
+      // Don't delete from storage immediately, keep for expired files
+      // Or schedule for cleanup
+    }
+    
+    return deleted;
+  }
+}
+
+export default new FileService();class Message
 {
   static validate(messageData)
   {
@@ -6097,11 +7242,13 @@ class MessageRepository
     };
   }
 
+  // ── Core message operations ───────────────────────────────────────────────
+
   async createMessage(messageData)
   {
     try {
       console.log('📝 Creating message in chat:', messageData.chatId);
-      
+
       Message.validate(messageData);
 
       const message = {
@@ -6111,55 +7258,45 @@ class MessageRepository
       };
 
       const result = await this.getCollection().insertOne(message);
-      
       console.log('✅ Message created successfully');
-      
-      return { 
-        ...message,
-        _id: result.insertedId 
-      };
+
+      return { ...message, _id: result.insertedId };
     } catch (err) {
       console.error('❌ Failed to save message:', err);
       throw new Error('Failed to save message');
     }
   }
-  
+
   async getChatMessages(chatId, chatType, limit = 50)
   {
     try {
       console.log(`📋 Getting ${chatType} messages for chat:`, chatId);
-      
+
       const messages = await this.getCollection()
-        .find({
-          chatId,
-          chatType
-        })
+        .find({ chatId, chatType })
         .sort({ createdAt: -1 })
         .limit(limit)
         .toArray();
-      
+
       console.log(`✅ Found ${messages.length} messages`);
       return messages;
     } catch (err) {
       console.error('❌ Failed to get messages:', err);
       throw new Error('Failed to get messages');
-    } 
+    }
   }
 
   async getRoomMessages(roomId, limit = 50)
   {
     try {
       console.log('📋 Getting room messages for room:', roomId);
-      
+
       const messages = await this.getCollection()
-        .find({ 
-          roomId,
-          chatType: 'room'
-         })
+        .find({ roomId, chatType: 'room' })
         .sort({ createdAt: -1 })
         .limit(limit)
         .toArray();
-      
+
       console.log(`✅ Found ${messages.length} room messages`);
       return messages;
     } catch (err) {
@@ -6171,14 +7308,10 @@ class MessageRepository
   async markAsRead(messageId, userId)
   {
     try {
-      console.log('👁️ Marking message as read:', messageId);
-      
       await this.getCollection().updateOne(
         { _id: new ObjectId(messageId) },
         { $addToSet: { readBy: userId } }
       );
-      
-      console.log('✅ Message marked as read');
     } catch (err) {
       console.error('❌ Failed to mark message as read:', err);
       throw new Error('Failed to mark message as read');
@@ -6188,8 +7321,6 @@ class MessageRepository
   async getPrivateMessages(userId1, userId2, limit = 50)
   {
     try {
-      console.log('📋 Getting private messages between users');
-      
       const messages = await this.getCollection()
         .find({
           $or: [
@@ -6201,8 +7332,7 @@ class MessageRepository
         .sort({ createdAt: -1 })
         .limit(limit)
         .toArray();
-      
-      console.log(`✅ Found ${messages.length} private messages`);
+
       return messages;
     } catch (err) {
       console.error('❌ Failed to get private messages:', err);
@@ -6213,13 +7343,9 @@ class MessageRepository
   async deleteMessage(messageId)
   {
     try {
-      console.log('🗑️ Deleting message:', messageId);
-      
-      const result = await this.getCollection().deleteOne({ 
-        _id: new ObjectId(messageId) 
+      const result = await this.getCollection().deleteOne({
+        _id: new ObjectId(messageId)
       });
-      
-      console.log('✅ Message deleted successfully');
       return result.deletedCount > 0;
     } catch (err) {
       console.error('❌ Failed to delete message:', err);
@@ -6230,42 +7356,41 @@ class MessageRepository
   async getUnreadCount(userId)
   {
     try {
-      console.log('📋 Getting unread count for user:', userId);
-      
-      const count = await this.getCollection().countDocuments({
+      return await this.getCollection().countDocuments({
         receiverId: userId,
         readBy: { $ne: userId }
       });
-      
-      console.log(`✅ User has ${count} unread messages`);
-      return count;
     } catch (err) {
       console.error('❌ Failed to get unread count:', err);
       throw new Error('Failed to get unread count');
     }
   }
 
-  // Add encrypted message storage methods
+  // ── Encrypted message operations ──────────────────────────────────────────
 
+  /**
+   * Store an encrypted message with two bundles:
+   *   encryptedContent          — encrypted for the recipient
+   *   encryptedContentForSender — encrypted for the sender (for history decryption)
+   */
   async createEncryptedMessage(messageData) {
     try {
       console.log('📝 Creating encrypted message in chat:', messageData.chatId);
 
       const message = {
         ...messageData,
-        isEncrypted: true,  // Flag to indicate this is encrypted
-        encryptedContent: messageData.encryptedContent, // The encrypted bundle
-        createdAt: new Date(),
-        readBy: [messageData.senderId]
+        isEncrypted:               true,
+        encryptedContent:          messageData.encryptedContent,
+        encryptedContentForSender: messageData.encryptedContentForSender || null,
+        content:                   null,
+        createdAt:                 new Date(),
+        readBy:                    [messageData.senderId]
       };
 
       const result = await this.getCollection().insertOne(message);
       console.log('✅ Encrypted message created successfully');
 
-      return { 
-        ...message,
-        _id: result.insertedId 
-      };
+      return { ...message, _id: result.insertedId };
     } catch (err) {
       console.error('❌ Failed to save encrypted message:', err);
       throw new Error('Failed to save encrypted message');
@@ -6274,58 +7399,37 @@ class MessageRepository
 
   async getEncryptedMessages(chatId, chatType, limit = 50) {
     try {
-      const messages = await this.getCollection()
-        .find({
-          chatId,
-          chatType,
-          isEncrypted: true
-        })
+      return await this.getCollection()
+        .find({ chatId, chatType, isEncrypted: true })
         .sort({ createdAt: -1 })
         .limit(limit)
         .toArray();
-      
-      return messages;
     } catch (err) {
       console.error('Failed to get encrypted messages:', err);
       return [];
     }
   }
 
-  // ─── ADD THESE METHODS to your existing MessageRepository class ───────────────
-//
-// Place them at the bottom of the class, before the closing brace.
-// Also add the text index to db.js createIndexes():
-//
-//   await this.db.collection('messages').createIndex(
-//     { content: 'text', senderName: 'text' },
-//     { name: 'messages_text_search' }
-//   );
+  // ── Search ────────────────────────────────────────────────────────────────
 
   /**
-   * Full-text search across messages.
-   *
-   * @param {string}  query       - The search term
-   * @param {object}  filters     - { chatId, chatType, sender, from, to, limit }
-   * @returns {Array} Matching messages sorted by relevance then date
+   * Server-side full-text search.
+   * Only searches plain-text messages (room / group).
+   * Encrypted personal messages are handled client-side via getAllChatMessages.
    */
   async searchMessages(query, filters = {}) {
     try {
       const { chatId, chatType, sender, from, to, limit = 20 } = filters;
 
-      // Base filter — only search plain-text messages (not encrypted blobs)
       const filter = {
         isEncrypted: { $ne: true },
         content:     { $ne: null }
       };
 
-      // Scope to a specific chat if provided
       if (chatId)   filter.chatId   = chatId;
       if (chatType) filter.chatType = chatType;
+      if (sender)   filter.senderName = { $regex: sender, $options: 'i' };
 
-      // Filter by sender name (case-insensitive prefix match)
-      if (sender) filter.senderName = { $regex: sender, $options: 'i' };
-
-      // Date range filter
       if (from || to) {
         filter.createdAt = {};
         if (from) filter.createdAt.$gte = new Date(from);
@@ -6335,16 +7439,13 @@ class MessageRepository
       let results;
 
       if (query && query.trim()) {
-        // Use MongoDB $text search for full-text matching with relevance scoring
         filter.$text = { $search: query };
-
         results = await this.getCollection()
           .find(filter, { score: { $meta: 'textScore' } })
           .sort({ score: { $meta: 'textScore' }, createdAt: -1 })
           .limit(limit)
           .toArray();
       } else {
-        // No query text — just apply date/sender/chat filters
         results = await this.getCollection()
           .find(filter)
           .sort({ createdAt: -1 })
@@ -6360,22 +7461,49 @@ class MessageRepository
   }
 
   /**
-   * Search by sender name only (no text index needed).
+   * Fetch ALL messages for a personal or group chat so the client can
+   * decrypt them locally and run a search.
+   *
+   * Returns both plain-text and encrypted messages — the caller decides
+   * what to do with each type.
+   *
+   * Optional date range can narrow the result set so we don't pull the
+   * entire history when the user uses --from / --to flags.
+   *
+   * @param {string} chatId
+   * @param {string} chatType
+   * @param {number} limit       - Safety cap (default 500)
+   * @param {object} dateFilter  - { from?: string, to?: string } ISO dates
    */
-  async searchBySender(senderName, filters = {}) {
-    return this.searchMessages('', { ...filters, sender: senderName });
+  async getAllChatMessages(chatId, chatType, limit = 500, dateFilter = {}) {
+    try {
+      console.log(`📋 Fetching all ${chatType} messages for client-side search: ${chatId}`);
+
+      const filter = { chatId, chatType };
+
+      if (dateFilter.from || dateFilter.to) {
+        filter.createdAt = {};
+        if (dateFilter.from) filter.createdAt.$gte = new Date(dateFilter.from);
+        if (dateFilter.to)   filter.createdAt.$lte = new Date(dateFilter.to);
+      }
+
+      const messages = await this.getCollection()
+        .find(filter)
+        .sort({ createdAt: -1 })
+        .limit(limit)
+        .toArray();
+
+      console.log(`✅ Fetched ${messages.length} messages for client-side search`);
+      return messages;
+    } catch (err) {
+      console.error('❌ Failed to get messages for client-side search:', err);
+      return [];
+    }
   }
 
   /**
-   * Search within a date range only.
-   */
-  async searchByDateRange(from, to, filters = {}) {
-    return this.searchMessages('', { ...filters, from, to });
-  }
-
-  /**
-   * Return the N most recent messages matching a query — used for
-   * autocomplete / search suggestions.
+   * Search suggestions — unique content snippets matching a partial query.
+   * Only plain-text messages (encrypted content is excluded).
    */
   async getSearchSuggestions(partialQuery, chatId = null, limit = 5) {
     try {
@@ -6392,7 +7520,6 @@ class MessageRepository
         .project({ content: 1, senderName: 1, createdAt: 1, chatId: 1, chatType: 1 })
         .toArray();
 
-      // Return unique content snippets
       const seen = new Set();
       return results
         .filter(r => r.content && !seen.has(r.content) && seen.add(r.content))

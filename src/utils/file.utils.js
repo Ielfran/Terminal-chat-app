@@ -137,6 +137,61 @@ class FileUtils {
     const ext = path.extname(originalName);
     return `${year}/${month}/${fileId}${ext}`;
   }
+
+  
+/**
+ * Get file type from extension (fallback for missing MIME types)
+ */
+  getMimeTypeFromExtension(filename) {
+    const ext = path.extname(filename).toLowerCase();
+    const mimeMap = {
+      '.txt': 'text/plain',
+      '.log': 'text/plain',
+      '.js': 'text/javascript',
+      '.mjs': 'text/javascript',
+      '.json': 'application/json',
+      '.html': 'text/html',
+      '.htm': 'text/html',
+      '.css': 'text/css',
+      '.md': 'text/x-markdown',
+      '.py': 'text/x-python',
+      '.java': 'text/x-java',
+      '.c': 'text/x-c',
+      '.h': 'text/x-c',
+      '.cpp': 'text/x-c++',
+      '.hpp': 'text/x-c++',
+      '.rb': 'text/x-ruby',
+      '.php': 'text/x-php',
+      '.go': 'text/x-go',
+      '.rs': 'text/x-rust',
+      '.swift': 'text/x-swift',
+      '.kt': 'text/x-kotlin',
+      '.ts': 'text/x-typescript',
+      '.yml': 'text/x-yaml',
+      '.yaml': 'text/x-yaml',
+      '.xml': 'text/xml',
+      '.sh': 'text/x-sh',
+      '.bash': 'text/x-sh',
+      '.bat': 'text/x-batch',
+      '.cmd': 'text/x-batch',
+      '.ps1': 'text/x-powershell',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.png': 'image/png',
+      '.gif': 'image/gif',
+      '.webp': 'image/webp',
+      '.pdf': 'application/pdf',
+      '.doc': 'application/msword',
+      '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      '.zip': 'application/zip',
+      '.gz': 'application/x-gzip',
+      '.tar': 'application/x-tar',
+      '.rar': 'application/x-rar-compressed',
+      '.7z': 'application/x-7z-compressed'
+    };
+    
+    return mimeMap[ext] || null;
+  }
 }
 
 export default new FileUtils();
