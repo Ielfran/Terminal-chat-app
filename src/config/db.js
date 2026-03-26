@@ -61,27 +61,30 @@ class ChatDatabase
     try {
       console.log('🔧 Creating indexes...');
 
-      // Message indexes
+      // ── Messages ────────────────────────────────────────────────────────────
       await this.db.collection('messages').createIndex({ chatId: 1, chatType: 1, createdAt: -1 });
       await this.db.collection('messages').createIndex({ roomId: 1, createdAt: -1 });
-
-      // Full-text search index — covers content and senderName.
-      // MongoDB only allows one $text index per collection.
-      // Encrypted messages have content: null so they are naturally excluded.
       await this.db.collection('messages').createIndex(
         { content: 'text', senderName: 'text' },
         { name: 'messages_text_search', default_language: 'english' }
       );
 
-      // Session indexes
+      // ── Sessions ─────────────────────────────────────────────────────────────
       await this.db.collection('sessions').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
       await this.db.collection('sessions').createIndex({ userId: 1, isActive: 1 });
       await this.db.collection('sessions').createIndex({ accessToken: 1 }, { unique: true });
       await this.db.collection('sessions').createIndex({ refreshToken: 1 }, { unique: true, sparse: true });
 
+      // ── Calls (Bug 4 fix) ─────────────────────────────────────────────────
+      // call.repository.js defines createIndexes() but it was never wired up.
+      // Adding them here so they're created at startup alongside all other indexes.
+      await this.db.collection('calls').createIndex({ callId: 1 }, { unique: true });
+      await this.db.collection('calls').createIndex({ callerId: 1, initiatedAt: -1 });
+      await this.db.collection('calls').createIndex({ calleeId: 1, initiatedAt: -1 });
+      await this.db.collection('calls').createIndex({ status: 1 });
+
       console.log('✅ Indexes created successfully');
     } catch (error) {
-      // Index already exists errors (code 85/86) are harmless on restart
       if (error.code === 85 || error.code === 86) {
         console.log('ℹ️  Indexes already exist — skipping');
       } else {

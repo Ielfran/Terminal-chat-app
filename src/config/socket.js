@@ -1,12 +1,14 @@
+// src/config/socket.js
 import { Server } from 'socket.io';
-import authService from '../modules/auth/auth.service.js';
+import authService       from '../modules/auth/auth.service.js';
 import messageRepository from '../modules/message/message.repository.js';
-import rateLimiter from '../middleware/rate-limiter.js';
+import rateLimiter       from '../middleware/rate-limiter.js';
+import { registerCallEvents } from '../modules/calls/call.signaling.js';
 
 class SocketServer {
   constructor() {
-    this.io = null;
-    this.connectedUsers = new Map();
+    this.io             = null;
+    this.connectedUsers = new Map(); // keyed by userId.toString() — always a string
     this.activeRooms    = new Map();
   }
 
@@ -19,7 +21,6 @@ class SocketServer {
       cors: { origin: '*', methods: ['GET', 'POST'] }
     });
 
-    // Authentication middleware
     this.io.use(async (socket, next) => {
       try {
         const token = socket.handshake.auth.token;
@@ -42,7 +43,12 @@ class SocketServer {
 
         const user = await authService.verifyToken(token);
 
-        socket.userId    = user.id || user.userId;
+        // FIX Bug 2: Always store userId as a string.
+        // authService.verifyToken returns user.id which is a MongoDB ObjectId.
+        // Map.has() uses SameValueZero equality — ObjectId !== "string", so
+        // callService.initiateCall (connectedUsers.has(callee._id.toString()))
+        // would always return false → every call fails "user is not online".
+        socket.userId    = (user.id || user.userId).toString();
         socket.username  = user.username;
         socket.sessionId = user.sessionId;
 
@@ -73,20 +79,23 @@ class SocketServer {
   handleConnection(socket) {
     console.log(`User connected: ${socket.username} (${socket.userId})`);
 
-    // Join user and session rooms so security alerts can reach this socket
     socket.join(`user:${socket.userId}`);
     socket.join(`session:${socket.sessionId}`);
 
+    // socket.userId is already a plain string (see auth middleware fix above)
     this.connectedUsers.set(socket.userId, {
       socketId: socket.id,
       username: socket.username,
       joinedAt: new Date(),
-      ip: socket.handshake.address
+      ip:       socket.handshake.address
     });
 
     socket.emit('online-users', this.getOnlineUsers());
     this.sendRateLimitStatus(socket);
     this.broadcastOnlineUsers();
+
+    // ── WebRTC call signaling ─────────────────────────────────────────────────
+    registerCallEvents(socket, this.io);
 
     // ── join-chat ─────────────────────────────────────────────────────────────
 
@@ -96,15 +105,16 @@ class SocketServer {
       try {
         const roomName = `${chatType}:${chatId}`;
 
-        // Leave all rooms except the socket's own room
+        // Leave chat rooms but keep user:, session:, call: rooms intact
         Array.from(socket.rooms).forEach(room => {
-          if (room !== socket.id) socket.leave(room);
+          if (room === socket.id)          return;
+          if (room.startsWith('user:'))    return;
+          if (room.startsWith('session:')) return;
+          if (room.startsWith('call:'))    return;
+          socket.leave(room);
         });
 
         socket.join(roomName);
-        // Re-join user/session rooms so security alerts still reach this socket
-        socket.join(`user:${socket.userId}`);
-        socket.join(`session:${socket.sessionId}`);
 
         if (!this.activeRooms.has(roomName)) this.activeRooms.set(roomName, new Set());
         this.activeRooms.get(roomName).add(socket.userId);
@@ -126,10 +136,6 @@ class SocketServer {
           message: `You joined ${chatType} chat: ${chatId}`
         });
 
-        // Proactively tell the joining socket who else is already in the room.
-        // This is more reliable than the client sending a separate get-chat-users
-        // request (which races against the async join-chat processing and often
-        // returns an empty list before activeRooms is updated).
         const usersInRoom = this.activeRooms.get(roomName) || new Set();
         const userList = Array.from(usersInRoom)
           .map(uid => ({
@@ -138,6 +144,7 @@ class SocketServer {
           }))
           .filter(u => u.username);
         socket.emit('chat-users', userList);
+
       } catch (err) {
         socket.emit('error', { message: 'Failed to join chat: ' + err.message });
       }
@@ -174,17 +181,6 @@ class SocketServer {
     });
 
     // ── send-message (personal / group) ──────────────────────────────────────
-    //
-    // For encrypted personal messages the client sends TWO bundles:
-    //
-    //   content     — encrypted with the RECIPIENT's public key
-    //                 (only the recipient can decrypt this)
-    //
-    //   selfContent — encrypted with the SENDER's own public key
-    //                 (the sender decrypts this when viewing history)
-    //
-    // Both are stored in the message document so history is readable by
-    // both parties without any server-side decryption.
 
     socket.on('send-message', async ({ chatId, chatType, content, selfContent, isEncrypted }) => {
       if (!await this.checkRateLimit(socket, 'send-message', 'socket_messages')) return;
@@ -199,30 +195,19 @@ class SocketServer {
         let savedMessage;
 
         if (isEncrypted && chatType === 'personal' && content && content.startsWith('{')) {
-          // ── Encrypted personal message ──────────────────────────────────
           console.log(`🔒 Storing encrypted message in ${chatType} chat: ${chatId}`);
 
           savedMessage = await messageRepository.createEncryptedMessage({
-            content:                   null,          // plaintext never stored
-            encryptedContent:          content,       // recipient's copy
-            encryptedContentForSender: selfContent,   // sender's own copy for history
-            senderId:   socket.userId,
-            senderName: socket.username,
+            content:                   null,
+            encryptedContent:          content,
+            encryptedContentForSender: selfContent,
+            senderId:    socket.userId,
+            senderName:  socket.username,
             chatId,
             chatType,
             isEncrypted: true
           });
 
-          // For personal chats, deliver exclusively via user:<recipientId>.
-          // Every socket joins user:<userId> on connect and never leaves it,
-          // so this reaches the recipient whether they are in the chat room
-          // or browsing the menu — with no duplicates.
-          // (Sending to both the room AND the user room caused each message
-          //  to appear twice when the recipient was inside the chat.)
-          // Parse the sorted-pair chatId to find the recipient's userId.
-          // socket.userId may be a MongoDB ObjectId object, not a plain string,
-          // so convert it before comparing — otherwise !== always returns true
-          // and .find() returns the first element regardless of value.
           const myId        = socket.userId.toString();
           const userIds     = chatId.split('_');
           const recipientId = userIds.find(id => id !== myId);
@@ -238,9 +223,6 @@ class SocketServer {
             });
           }
 
-          // Delivery confirmation to the sender.
-          // The sender already displayed their message locally in plaintext,
-          // so we only need to confirm the message was saved.
           socket.emit('message-sent', {
             chatId,
             chatType,
@@ -250,7 +232,6 @@ class SocketServer {
           });
 
         } else {
-          // ── Plain text message ──────────────────────────────────────────
           savedMessage = await messageRepository.createMessage({
             content,
             senderId:   socket.userId,
@@ -259,7 +240,6 @@ class SocketServer {
             chatType
           });
 
-          // Broadcast to everyone in the room including the sender
           this.io.to(roomName).emit('new-message', {
             from:         socket.userId,
             fromUsername: socket.username,
@@ -339,11 +319,11 @@ class SocketServer {
 
         const savedMessage = await messageRepository.createMessage({
           content,
-          senderId:   socket.userId,
-          senderName: socket.username,
+          senderId:    socket.userId,
+          senderName:  socket.username,
           roomId,
-          chatType:   'room',
-          chatId:     roomId,
+          chatType:    'room',
+          chatId:      roomId,
           isEncrypted: false
         });
 
@@ -394,7 +374,7 @@ class SocketServer {
       }
     });
 
-    // ── Message history (also used by get-room-users) ─────────────────────────
+    // ── Message history ───────────────────────────────────────────────────────
 
     socket.on('get-room-users', async (data) => {
       try {
@@ -411,7 +391,6 @@ class SocketServer {
     // ── Typing indicator ──────────────────────────────────────────────────────
 
     socket.on('typing', (data) => {
-      // Not awaited — typing is fire-and-forget
       this.checkRateLimit(socket, 'typing', 'socket_events').then(allowed => {
         if (!allowed) return;
         try {
@@ -510,14 +489,14 @@ class SocketServer {
       this.broadcastOnlineUsers();
     });
 
-    // In socket.js - add file share event handler
+    // ── File sharing ──────────────────────────────────────────────────────────
+
     socket.on('share-file', async (data) => {
       try {
         const { chatId, chatType, fileId, shareCode, fileName, fileSize } = data;
-        
-        // Broadcast file share notification to room
+
         this.io.to(`${chatType}:${chatId}`).emit('file-shared', {
-          from: socket.userId,
+          from:         socket.userId,
           fromUsername: socket.username,
           fileId,
           shareCode,

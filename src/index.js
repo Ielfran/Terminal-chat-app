@@ -3,7 +3,8 @@ import readline from 'readline';
 import { io } from 'socket.io-client';
 import fs from 'fs';
 import path from 'path';
-  
+import open from 'open';
+
 const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
 
 const BASE_URL = 'http://localhost:3000';
@@ -28,6 +29,9 @@ let onlineUserIds   = new Set();
 let userPrivateKey = null;
 let userPublicKey  = null;
 let userPassword   = null;
+let currentCallId    = null;   // callId while in an active call
+let incomingCallId   = null;   // callId of a ringing call not yet answered
+let incomingCallFrom = null;   // caller's username
 
 let availablePersonalChats = [];
 
@@ -68,6 +72,12 @@ const getSeverityColor = (s) => ({
 }[s] || colors.yellow);
 
 const personalChatId = (a, b) => [a, b].sort().join('_');
+
+const formatDuration = (sec) => {
+  const m = String(Math.floor(sec / 60)).padStart(2,'0');
+  const s = String(sec % 60).padStart(2,'0');
+  return `${m}:${s}`;
+};
 
 const checkServerHealth = async () => {
   try { return (await axios.get(`${BASE_URL}/health`)).data.status === 'ok'; }
@@ -1148,6 +1158,37 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     }
   });
 
+  socket.on('call:incoming', ({ callId, from }) => {
+    incomingCallId   = callId;
+    incomingCallFrom = from;
+    printMessage(`\n📞 Incoming call from ${from}!`);
+    printMessage(`   /answer to accept · /reject to decline`);
+  });
+
+  socket.on('call:browser-open', async ({ callId, role, with: peer }) => {
+    currentCallId  = callId;
+    incomingCallId = null;
+    printMessage(`\n🔗 Opening call with ${peer}...`);
+    const url = `http://localhost:3000/call?callId=${callId}&token=${accessToken}&role=${role}&with=${encodeURIComponent(peer)}`;
+    try {
+      await open(url);
+      printMessage(`📞 Browser opened — /hangup to end · /mute to toggle mic`);
+    } catch {
+      printMessage(`⚠️  Open browser manually: ${url}`);
+    }
+  });
+
+  socket.on('call:rejected', ({ by }) => {
+    currentCallId = null;
+    printMessage(`\n📵 ${by} rejected the call`);
+  });
+
+  socket.on('call:ended', ({ by, duration }) => {
+    currentCallId = null;
+    const dur = duration ? ` (${formatDuration(duration)})` : '';
+    printMessage(`\n📵 Call ended by ${by}${dur}`);
+  });
+
   socket.on('file-shared', (data) => {
     if (inChat && data.from !== currentUser.id) {
       printMessage(`📎 ${data.fromUsername} shared "${data.fileName}" (${data.fileSize})`);
@@ -1314,6 +1355,14 @@ const handleCommand = async (command) => {
       console.log('  /share                    - Shares files');
       console.log('  /download                 - Download files');
       console.log('  /files                    - list all the files');
+            
+      console.log('\n🔐 Audio Call:');
+      console.log('  /call                     - Call a user');
+      console.log('  /answer                   - answer the call');
+      console.log('  /reject                   - rejec the incoming call');
+      console.log('  /hangup                   - hangup the call');
+      console.log('  /mute                     - mute the audio');
+      console.log('  /call-history             - list all the calls in history');
       
       console.log('\n🔐 SESSION:');
       console.log('  /devices                  - Active sessions');
@@ -1497,6 +1546,83 @@ const handleCommand = async (command) => {
       }
       break;
     
+    case '/call':
+      if (!parts[1]) { console.log('❌ Usage: /call <username>'); break; }
+      if (currentCallId) { console.log('❌ Already in a call. Use /hangup first.'); break; }
+      if (!socket?.connected) { console.log('❌ Not connected to server'); break; }
+      try {
+        const r = await axios.post(`${BASE_URL}/calls/initiate`,
+          { calleeUsername: parts[1] },
+          { headers: { Authorization: `Bearer ${accessToken}` } });
+        currentCallId = r.data.call.callId;
+        printMessage(`\n📞 Calling ${parts[1]}...`);
+      } catch (err) {
+        console.log('❌', err.response?.data?.error || err.message);
+      }
+      break;
+    
+    case '/answer':
+      if (!incomingCallId) { console.log('❌ No incoming call'); break; }
+      try {
+        await axios.post(`${BASE_URL}/calls/${incomingCallId}/accept`, {},
+          { headers: { Authorization: `Bearer ${accessToken}` } });
+        printMessage(`\n✅ Accepted — opening browser...`);
+      } catch (err) {
+        console.log('❌', err.response?.data?.error || err.message);
+      }
+      break;
+    
+    case '/reject':
+      if (!incomingCallId) { console.log('❌ No incoming call'); break; }
+      try {
+        await axios.post(`${BASE_URL}/calls/${incomingCallId}/reject`, {},
+          { headers: { Authorization: `Bearer ${accessToken}` } });
+        incomingCallId = incomingCallFrom = null;
+        printMessage(`\n📵 Call rejected`);
+      } catch (err) {
+        console.log('❌', err.response?.data?.error || err.message);
+      }
+      break;
+    
+    case '/hangup':
+      if (!currentCallId) { console.log('❌ No active call'); break; }
+      try {
+        await axios.post(`${BASE_URL}/calls/${currentCallId}/end`, {},
+          { headers: { Authorization: `Bearer ${accessToken}` } });
+        socket?.emit('call:hangup', { callId: currentCallId });
+        currentCallId = null;
+        printMessage(`\n📵 Call ended`);
+      } catch (err) {
+        console.log('❌', err.response?.data?.error || err.message);
+      }
+      break;
+    
+    case '/mute':
+      if (!currentCallId) { console.log('❌ No active call'); break; }
+      socket?.emit('call:mute', { callId: currentCallId, muted: true });
+      console.log('🔇 Sent mute toggle to browser');
+      break;
+    
+    case '/call-history':
+      try {
+        const r = await axios.get(`${BASE_URL}/calls/history`,
+          { headers: { Authorization: `Bearer ${accessToken}` } });
+        const calls = r.data.calls;
+        if (!calls.length) { console.log('No call history'); break; }
+        console.log('\n' + '━'.repeat(55) + '\n📞 CALL HISTORY\n' + '━'.repeat(55));
+        calls.forEach(c => {
+          const dir  = c.callerUsername === currentUser?.username ? '→' : '←';
+          const peer = c.callerUsername === currentUser?.username ? c.calleeUsername : c.callerUsername;
+          const dur  = c.duration ? formatDuration(c.duration) : '--:--';
+          const icon = c.status === 'ended' ? '✅' : c.status === 'rejected' ? '❌' : '📵';
+          console.log(`${icon} ${dir} ${peer.padEnd(16)} ${dur}   ${new Date(c.initiatedAt).toLocaleString()}`);
+        });
+        console.log('━'.repeat(55) + '\n');
+      } catch (err) {
+        console.log('❌', err.response?.data?.error || err.message);
+      }
+      break;
+
     case '/files':
       await listFiles();
       break;

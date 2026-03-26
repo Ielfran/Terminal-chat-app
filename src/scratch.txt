@@ -9,8 +9,12 @@ import encryptionController from './modules/encryption/encryption.controller.js'
 import userRepository from './modules/user/user.repository.js';
 import messageRepository from './modules/message/message.repository.js';
 import fileController from './modules/files/file.controller.js';
+import callController from './modules/calls/call.controller.js';
+import { fileURLToPath } from 'url';
+import path from 'path';
 
 const app = express();
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 app.use(express.json());
 
@@ -18,6 +22,8 @@ app.use((req, res, next) => {
   console.log(`${new Date().toISOString()} - ${req.method} ${req.path}`);
   next();
 });
+
+app.use(express.static(path.join(__dirname, '../public')));
 
 // ── Public Auth Routes ────────────────────────────────────────────────────────
 app.post('/register', rateLimiter.httpLimiter('register_ip'), authController.register);
@@ -246,6 +252,18 @@ app.use((err, req, res, next) => {
   console.error('Server error:', err);
   res.status(500).json({ error: 'Internal server error' });
 });
+
+
+app.get('/call', (req, res) => {
+  res.sendFile(path.join(__dirname, '../public/call.html'));
+});
+
+// --- add call routes (before the 404 handler at the bottom) ---
+app.post('/calls/initiate',          requireAuth, callController.initiateCall);
+app.post('/calls/:callId/accept',    requireAuth, callController.acceptCall);
+app.post('/calls/:callId/reject',    requireAuth, callController.rejectCall);
+app.post('/calls/:callId/end',       requireAuth, callController.endCall);
+app.get('/calls/history',            requireAuth, callController.getCallHistory);
 
 export default app;const WebSocket = require('ws');
 const readline = require('readline');
@@ -634,6 +652,9 @@ class ChatDatabase
 export default new ChatDatabase();import axios from 'axios';
 import readline from 'readline';
 import { io } from 'socket.io-client';
+import fs from 'fs';
+import path from 'path';
+import open from 'open';
 
 const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
 
@@ -659,6 +680,9 @@ let onlineUserIds   = new Set();
 let userPrivateKey = null;
 let userPublicKey  = null;
 let userPassword   = null;
+let currentCallId    = null;   // callId while in an active call
+let incomingCallId   = null;   // callId of a ringing call not yet answered
+let incomingCallFrom = null;   // caller's username
 
 let availablePersonalChats = [];
 
@@ -699,6 +723,12 @@ const getSeverityColor = (s) => ({
 }[s] || colors.yellow);
 
 const personalChatId = (a, b) => [a, b].sort().join('_');
+
+const formatDuration = (sec) => {
+  const m = String(Math.floor(sec / 60)).padStart(2,'0');
+  const s = String(sec % 60).padStart(2,'0');
+  return `${m}:${s}`;
+};
 
 const checkServerHealth = async () => {
   try { return (await axios.get(`${BASE_URL}/health`)).data.status === 'ok'; }
@@ -1432,9 +1462,6 @@ const shareFile = async (filePath) => {
     return;
   }
   
-  const fs = await import('fs');
-  const path = await import('path');
-  
   // Check if file exists
   if (!fs.existsSync(filePath)) {
     console.log(`❌ File not found: ${filePath}`);
@@ -1782,6 +1809,37 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
     }
   });
 
+  socket.on('call:incoming', ({ callId, from }) => {
+    incomingCallId   = callId;
+    incomingCallFrom = from;
+    printMessage(`\n📞 Incoming call from ${from}!`);
+    printMessage(`   /answer to accept · /reject to decline`);
+  });
+
+  socket.on('call:browser-open', async ({ callId, role, with: peer }) => {
+    currentCallId  = callId;
+    incomingCallId = null;
+    printMessage(`\n🔗 Opening call with ${peer}...`);
+    const url = `http://localhost:3000/call?callId=${callId}&token=${accessToken}&role=${role}&with=${encodeURIComponent(peer)}`;
+    try {
+      await open(url);
+      printMessage(`📞 Browser opened — /hangup to end · /mute to toggle mic`);
+    } catch {
+      printMessage(`⚠️  Open browser manually: ${url}`);
+    }
+  });
+
+  socket.on('call:rejected', ({ by }) => {
+    currentCallId = null;
+    printMessage(`\n📵 ${by} rejected the call`);
+  });
+
+  socket.on('call:ended', ({ by, duration }) => {
+    currentCallId = null;
+    const dur = duration ? ` (${formatDuration(duration)})` : '';
+    printMessage(`\n📵 Call ended by ${by}${dur}`);
+  });
+
   socket.on('file-shared', (data) => {
     if (inChat && data.from !== currentUser.id) {
       printMessage(`📎 ${data.fromUsername} shared "${data.fileName}" (${data.fileSize})`);
@@ -1948,6 +2006,14 @@ const handleCommand = async (command) => {
       console.log('  /share                    - Shares files');
       console.log('  /download                 - Download files');
       console.log('  /files                    - list all the files');
+            
+      console.log('\n🔐 Audio Call:');
+      console.log('  /call                     - Call a user');
+      console.log('  /answer                   - answer the call');
+      console.log('  /reject                   - rejec the incoming call');
+      console.log('  /hangup                   - hangup the call');
+      console.log('  /mute                     - mute the audio');
+      console.log('  /call-history             - list all the calls in history');
       
       console.log('\n🔐 SESSION:');
       console.log('  /devices                  - Active sessions');
@@ -2131,6 +2197,83 @@ const handleCommand = async (command) => {
       }
       break;
     
+    case '/call':
+      if (!parts[1]) { console.log('❌ Usage: /call <username>'); break; }
+      if (currentCallId) { console.log('❌ Already in a call. Use /hangup first.'); break; }
+      if (!socket?.connected) { console.log('❌ Not connected to server'); break; }
+      try {
+        const r = await axios.post(`${BASE_URL}/calls/initiate`,
+          { calleeUsername: parts[1] },
+          { headers: { Authorization: `Bearer ${accessToken}` } });
+        currentCallId = r.data.call.callId;
+        printMessage(`\n📞 Calling ${parts[1]}...`);
+      } catch (err) {
+        console.log('❌', err.response?.data?.error || err.message);
+      }
+      break;
+    
+    case '/answer':
+      if (!incomingCallId) { console.log('❌ No incoming call'); break; }
+      try {
+        await axios.post(`${BASE_URL}/calls/${incomingCallId}/accept`, {},
+          { headers: { Authorization: `Bearer ${accessToken}` } });
+        printMessage(`\n✅ Accepted — opening browser...`);
+      } catch (err) {
+        console.log('❌', err.response?.data?.error || err.message);
+      }
+      break;
+    
+    case '/reject':
+      if (!incomingCallId) { console.log('❌ No incoming call'); break; }
+      try {
+        await axios.post(`${BASE_URL}/calls/${incomingCallId}/reject`, {},
+          { headers: { Authorization: `Bearer ${accessToken}` } });
+        incomingCallId = incomingCallFrom = null;
+        printMessage(`\n📵 Call rejected`);
+      } catch (err) {
+        console.log('❌', err.response?.data?.error || err.message);
+      }
+      break;
+    
+    case '/hangup':
+      if (!currentCallId) { console.log('❌ No active call'); break; }
+      try {
+        await axios.post(`${BASE_URL}/calls/${currentCallId}/end`, {},
+          { headers: { Authorization: `Bearer ${accessToken}` } });
+        socket?.emit('call:hangup', { callId: currentCallId });
+        currentCallId = null;
+        printMessage(`\n📵 Call ended`);
+      } catch (err) {
+        console.log('❌', err.response?.data?.error || err.message);
+      }
+      break;
+    
+    case '/mute':
+      if (!currentCallId) { console.log('❌ No active call'); break; }
+      socket?.emit('call:mute', { callId: currentCallId, muted: true });
+      console.log('🔇 Sent mute toggle to browser');
+      break;
+    
+    case '/call-history':
+      try {
+        const r = await axios.get(`${BASE_URL}/calls/history`,
+          { headers: { Authorization: `Bearer ${accessToken}` } });
+        const calls = r.data.calls;
+        if (!calls.length) { console.log('No call history'); break; }
+        console.log('\n' + '━'.repeat(55) + '\n📞 CALL HISTORY\n' + '━'.repeat(55));
+        calls.forEach(c => {
+          const dir  = c.callerUsername === currentUser?.username ? '→' : '←';
+          const peer = c.callerUsername === currentUser?.username ? c.calleeUsername : c.callerUsername;
+          const dur  = c.duration ? formatDuration(c.duration) : '--:--';
+          const icon = c.status === 'ended' ? '✅' : c.status === 'rejected' ? '❌' : '📵';
+          console.log(`${icon} ${dir} ${peer.padEnd(16)} ${dur}   ${new Date(c.initiatedAt).toLocaleString()}`);
+        });
+        console.log('━'.repeat(55) + '\n');
+      } catch (err) {
+        console.log('❌', err.response?.data?.error || err.message);
+      }
+      break;
+
     case '/files':
       await listFiles();
       break;
@@ -2710,7 +2853,10 @@ class ChatDatabase
   }
 }
 
-export default new ChatDatabase();// src/config/file.config.js
+export default new ChatDatabase();import path from 'path';
+import { fileURLToPath } from 'url';
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
 export const fileConfig = {
   // Storage limits
   maxFileSize: 100 * 1024 * 1024, // 100 MB
@@ -2720,9 +2866,12 @@ export const fileConfig = {
   
   // File expiration
   fileExpirationDays: 7,
-  
-  // Allowed file types
-  allowedMimeTypes: {
+   allowedMimeTypes: {
+    // Text files - ADD application/octet-stream for text files
+    'application/octet-stream': ['.txt', '.log', '.text', '.js', '.json', '.html', '.css', '.md', '.py', '.java', '.c', '.cpp', '.h', '.yml', '.yaml', '.xml', '.sh', '.bat', '.ps1'],
+    'text/plain': ['.txt', '.log', '.text'],
+    'text/x-log': ['.log'],
+    
     // Images
     'image/jpeg': ['.jpg', '.jpeg'],
     'image/png': ['.png'],
@@ -2731,23 +2880,47 @@ export const fileConfig = {
     
     // Documents
     'application/pdf': ['.pdf'],
-    'text/plain': ['.txt', '.log'],
     'application/msword': ['.doc'],
     'application/vnd.openxmlformats-officedocument.wordprocessingml.document': ['.docx'],
+    'application/rtf': ['.rtf'],
     
     // Code files
-    'text/javascript': ['.js'],
+    'text/javascript': ['.js', '.mjs'],
     'text/x-python': ['.py'],
     'text/html': ['.html', '.htm'],
     'text/css': ['.css'],
     'application/json': ['.json'],
+    'text/x-java': ['.java'],
+    'text/x-c': ['.c', '.h'],
+    'text/x-c++': ['.cpp', '.hpp'],
+    'text/x-ruby': ['.rb'],
+    'text/x-php': ['.php'],
+    'text/x-go': ['.go'],
+    'text/x-rust': ['.rs'],
+    'text/x-swift': ['.swift'],
+    'text/x-kotlin': ['.kt'],
+    'text/x-typescript': ['.ts'],
+    'text/x-markdown': ['.md', '.markdown'],
+    'text/x-yaml': ['.yml', '.yaml'],
+    'text/xml': ['.xml'],
+    'text/x-sh': ['.sh', '.bash'],
+    'text/x-batch': ['.bat', '.cmd'],
+    'text/x-powershell': ['.ps1'],
     
     // Archives
     'application/zip': ['.zip'],
     'application/x-gzip': ['.gz', '.tgz'],
-    'application/x-rar-compressed': ['.rar']
+    'application/x-rar-compressed': ['.rar'],
+    'application/x-7z-compressed': ['.7z'],
+    'application/x-tar': ['.tar'],
   },
   
+  // Blocked file types (security)
+  blockedMimeTypes: [
+    'application/x-msdownload',  // .exe
+    'application/x-executable',  // executables
+  ],
+/*   
   // Blocked file types (security)
   blockedMimeTypes: [
     'application/x-msdownload',  // .exe
@@ -2757,9 +2930,9 @@ export const fileConfig = {
     'application/x-executable',  // executables
     'text/x-shellscript'         // shell scripts
   ],
-  
+   */
   // Storage paths
-  uploadPath: process.env.FILE_UPLOAD_PATH || './uploads',
+  uploadPath: process.env.FILE_UPLOAD_PATH || path.join(__dirname, '../uploads'),
   tempPath: process.env.FILE_TEMP_PATH || './uploads/temp',
   
   // Thumbnail settings
@@ -2768,14 +2941,16 @@ export const fileConfig = {
     medium: { width: 300, height: 300 },
     large: { width: 800, height: 800 }
   }
-};import { Server } from 'socket.io';
-import authService from '../modules/auth/auth.service.js';
+};// src/config/socket.js
+import { Server } from 'socket.io';
+import authService       from '../modules/auth/auth.service.js';
 import messageRepository from '../modules/message/message.repository.js';
-import rateLimiter from '../middleware/rate-limiter.js';
+import rateLimiter       from '../middleware/rate-limiter.js';
+import { registerCallEvents } from '../modules/calls/call.signaling.js';
 
 class SocketServer {
   constructor() {
-    this.io = null;
+    this.io             = null;
     this.connectedUsers = new Map();
     this.activeRooms    = new Map();
   }
@@ -2843,7 +3018,7 @@ class SocketServer {
   handleConnection(socket) {
     console.log(`User connected: ${socket.username} (${socket.userId})`);
 
-    // Join user and session rooms so security alerts can reach this socket
+    // Join user and session rooms so security alerts + call events reach this socket
     socket.join(`user:${socket.userId}`);
     socket.join(`session:${socket.sessionId}`);
 
@@ -2851,12 +3026,17 @@ class SocketServer {
       socketId: socket.id,
       username: socket.username,
       joinedAt: new Date(),
-      ip: socket.handshake.address
+      ip:       socket.handshake.address
     });
 
     socket.emit('online-users', this.getOnlineUsers());
     this.sendRateLimitStatus(socket);
     this.broadcastOnlineUsers();
+
+    // ── WebRTC call signaling ─────────────────────────────────────────────────
+    // Registers: call:join, call:offer, call:answer, call:ice, call:hangup,
+    //            call:mute
+    registerCallEvents(socket, this.io);
 
     // ── join-chat ─────────────────────────────────────────────────────────────
 
@@ -2866,15 +3046,17 @@ class SocketServer {
       try {
         const roomName = `${chatType}:${chatId}`;
 
-        // Leave all rooms except the socket's own room
+        // Leave all chat/room rooms — but KEEP user:, session:, and call: rooms
+        // so security alerts and active calls are not disrupted.
         Array.from(socket.rooms).forEach(room => {
-          if (room !== socket.id) socket.leave(room);
+          if (room === socket.id)                  return; // own room
+          if (room.startsWith('user:'))            return; // security alerts
+          if (room.startsWith('session:'))         return; // security alerts
+          if (room.startsWith('call:'))            return; // active WebRTC call
+          socket.leave(room);
         });
 
         socket.join(roomName);
-        // Re-join user/session rooms so security alerts still reach this socket
-        socket.join(`user:${socket.userId}`);
-        socket.join(`session:${socket.sessionId}`);
 
         if (!this.activeRooms.has(roomName)) this.activeRooms.set(roomName, new Set());
         this.activeRooms.get(roomName).add(socket.userId);
@@ -2897,9 +3079,6 @@ class SocketServer {
         });
 
         // Proactively tell the joining socket who else is already in the room.
-        // This is more reliable than the client sending a separate get-chat-users
-        // request (which races against the async join-chat processing and often
-        // returns an empty list before activeRooms is updated).
         const usersInRoom = this.activeRooms.get(roomName) || new Set();
         const userList = Array.from(usersInRoom)
           .map(uid => ({
@@ -2908,6 +3087,7 @@ class SocketServer {
           }))
           .filter(u => u.username);
         socket.emit('chat-users', userList);
+
       } catch (err) {
         socket.emit('error', { message: 'Failed to join chat: ' + err.message });
       }
@@ -2946,15 +3126,11 @@ class SocketServer {
     // ── send-message (personal / group) ──────────────────────────────────────
     //
     // For encrypted personal messages the client sends TWO bundles:
-    //
     //   content     — encrypted with the RECIPIENT's public key
-    //                 (only the recipient can decrypt this)
+    //   selfContent — encrypted with the SENDER's own public key (for history)
     //
-    //   selfContent — encrypted with the SENDER's own public key
-    //                 (the sender decrypts this when viewing history)
-    //
-    // Both are stored in the message document so history is readable by
-    // both parties without any server-side decryption.
+    // Both are stored so history is readable by both parties without any
+    // server-side decryption.
 
     socket.on('send-message', async ({ chatId, chatType, content, selfContent, isEncrypted }) => {
       if (!await this.checkRateLimit(socket, 'send-message', 'socket_messages')) return;
@@ -2973,26 +3149,17 @@ class SocketServer {
           console.log(`🔒 Storing encrypted message in ${chatType} chat: ${chatId}`);
 
           savedMessage = await messageRepository.createEncryptedMessage({
-            content:                   null,          // plaintext never stored
-            encryptedContent:          content,       // recipient's copy
-            encryptedContentForSender: selfContent,   // sender's own copy for history
-            senderId:   socket.userId,
-            senderName: socket.username,
+            content:                   null,
+            encryptedContent:          content,
+            encryptedContentForSender: selfContent,
+            senderId:    socket.userId,
+            senderName:  socket.username,
             chatId,
             chatType,
             isEncrypted: true
           });
 
-          // For personal chats, deliver exclusively via user:<recipientId>.
-          // Every socket joins user:<userId> on connect and never leaves it,
-          // so this reaches the recipient whether they are in the chat room
-          // or browsing the menu — with no duplicates.
-          // (Sending to both the room AND the user room caused each message
-          //  to appear twice when the recipient was inside the chat.)
-          // Parse the sorted-pair chatId to find the recipient's userId.
-          // socket.userId may be a MongoDB ObjectId object, not a plain string,
-          // so convert it before comparing — otherwise !== always returns true
-          // and .find() returns the first element regardless of value.
+          // Deliver exclusively via user:<recipientId> to avoid duplicates.
           const myId        = socket.userId.toString();
           const userIds     = chatId.split('_');
           const recipientId = userIds.find(id => id !== myId);
@@ -3008,9 +3175,7 @@ class SocketServer {
             });
           }
 
-          // Delivery confirmation to the sender.
-          // The sender already displayed their message locally in plaintext,
-          // so we only need to confirm the message was saved.
+          // Delivery confirmation to sender (they already displayed locally)
           socket.emit('message-sent', {
             chatId,
             chatType,
@@ -3029,7 +3194,6 @@ class SocketServer {
             chatType
           });
 
-          // Broadcast to everyone in the room including the sender
           this.io.to(roomName).emit('new-message', {
             from:         socket.userId,
             fromUsername: socket.username,
@@ -3109,11 +3273,11 @@ class SocketServer {
 
         const savedMessage = await messageRepository.createMessage({
           content,
-          senderId:   socket.userId,
-          senderName: socket.username,
+          senderId:    socket.userId,
+          senderName:  socket.username,
           roomId,
-          chatType:   'room',
-          chatId:     roomId,
+          chatType:    'room',
+          chatId:      roomId,
           isEncrypted: false
         });
 
@@ -3164,7 +3328,7 @@ class SocketServer {
       }
     });
 
-    // ── Message history (also used by get-room-users) ─────────────────────────
+    // ── Message history ───────────────────────────────────────────────────────
 
     socket.on('get-room-users', async (data) => {
       try {
@@ -3181,7 +3345,6 @@ class SocketServer {
     // ── Typing indicator ──────────────────────────────────────────────────────
 
     socket.on('typing', (data) => {
-      // Not awaited — typing is fire-and-forget
       this.checkRateLimit(socket, 'typing', 'socket_events').then(allowed => {
         if (!allowed) return;
         try {
@@ -3280,14 +3443,14 @@ class SocketServer {
       this.broadcastOnlineUsers();
     });
 
-    // In socket.js - add file share event handler
+    // ── File sharing ──────────────────────────────────────────────────────────
+
     socket.on('share-file', async (data) => {
       try {
         const { chatId, chatType, fileId, shareCode, fileName, fileSize } = data;
-        
-        // Broadcast file share notification to room
+
         this.io.to(`${chatType}:${chatId}`).emit('file-shared', {
-          from: socket.userId,
+          from:         socket.userId,
           fromUsername: socket.username,
           fileId,
           shareCode,
@@ -3333,7 +3496,14 @@ class SocketServer {
   }
 }
 
-export default new SocketServer();// src/crypto/keyExchange.js - Using only Node.js built-in crypto
+export default new SocketServer();// src/config/webrtc.config.js
+export const webrtcConfig = {
+  iceServers: [
+    { urls: 'stun:stun.cloudflare.com:3478' },     // faster globally in 2025+
+    { urls: 'stun:stun.l.google.com:19302' },       // fallback
+  ],
+  iceCandidatePoolSize: 10,
+};// src/crypto/keyExchange.js - Using only Node.js built-in crypto
 import crypto from 'crypto';
 
 class KeyExchange {
@@ -5167,6 +5337,61 @@ class FileUtils {
     const ext = path.extname(originalName);
     return `${year}/${month}/${fileId}${ext}`;
   }
+
+  
+/**
+ * Get file type from extension (fallback for missing MIME types)
+ */
+  getMimeTypeFromExtension(filename) {
+    const ext = path.extname(filename).toLowerCase();
+    const mimeMap = {
+      '.txt': 'text/plain',
+      '.log': 'text/plain',
+      '.js': 'text/javascript',
+      '.mjs': 'text/javascript',
+      '.json': 'application/json',
+      '.html': 'text/html',
+      '.htm': 'text/html',
+      '.css': 'text/css',
+      '.md': 'text/x-markdown',
+      '.py': 'text/x-python',
+      '.java': 'text/x-java',
+      '.c': 'text/x-c',
+      '.h': 'text/x-c',
+      '.cpp': 'text/x-c++',
+      '.hpp': 'text/x-c++',
+      '.rb': 'text/x-ruby',
+      '.php': 'text/x-php',
+      '.go': 'text/x-go',
+      '.rs': 'text/x-rust',
+      '.swift': 'text/x-swift',
+      '.kt': 'text/x-kotlin',
+      '.ts': 'text/x-typescript',
+      '.yml': 'text/x-yaml',
+      '.yaml': 'text/x-yaml',
+      '.xml': 'text/xml',
+      '.sh': 'text/x-sh',
+      '.bash': 'text/x-sh',
+      '.bat': 'text/x-batch',
+      '.cmd': 'text/x-batch',
+      '.ps1': 'text/x-powershell',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.png': 'image/png',
+      '.gif': 'image/gif',
+      '.webp': 'image/webp',
+      '.pdf': 'application/pdf',
+      '.doc': 'application/msword',
+      '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      '.zip': 'application/zip',
+      '.gz': 'application/x-gzip',
+      '.tar': 'application/x-tar',
+      '.rar': 'application/x-rar-compressed',
+      '.7z': 'application/x-7z-compressed'
+    };
+    
+    return mimeMap[ext] || null;
+  }
 }
 
 export default new FileUtils();import FingerprintJS from '@fingerprintjs/fingerprintjs';
@@ -5469,18 +5694,6 @@ class TokenUtils
     }
   }
 
-  isBot(userAgent) {
-      if (!userAgent) return false;
-      
-      const botPatterns = [
-          'bot', 'crawler', 'spider', 'scraper', 'curl',
-          'wget', 'python', 'java', 'node', 'go-http',
-          'headless', 'phantom', 'selenium', 'puppet'
-      ];
-      
-      const ua = userAgent.toLowerCase();
-      return botPatterns.some(pattern => ua.includes(pattern));
-  }
   verifyTokenVersion(token, expectedVersion)
   {
     try {
@@ -6520,7 +6733,434 @@ class AuthService
   }
 }
 
-export default new AuthService();import encryptionService from '../../services/encryption.service.js';
+export default new AuthService();// src/modules/calls/call.controller.js
+import callService      from './call.service.js';
+import userRepository   from '../user/user.repository.js';
+
+// ── Initiate ────────────────────────────────────────────────────────────────
+
+export const initiateCall = async (req, res) => {
+  try {
+    const { calleeUsername } = req.body;
+    if (!calleeUsername) return res.status(400).json({ error: 'calleeUsername is required' });
+
+    // req.user only has id — look up username
+    const caller = await userRepository.findById(req.user.id);
+    if (!caller) return res.status(401).json({ error: 'User not found' });
+
+    const call = await callService.initiateCall(req.user.id, caller.username, calleeUsername);
+
+    res.json({
+      success: true,
+      call: { callId: call.callId, status: call.status, callee: calleeUsername },
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+};
+
+// ── Accept ──────────────────────────────────────────────────────────────────
+
+export const acceptCall = async (req, res) => {
+  try {
+    const { callId } = req.params;
+
+    const callee = await userRepository.findById(req.user.id);
+    if (!callee) return res.status(401).json({ error: 'User not found' });
+
+    await callService.acceptCall(callId, req.user.id, callee.username);
+    res.json({ success: true, message: 'Call accepted — opening browser on both ends' });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+};
+
+// ── Reject ──────────────────────────────────────────────────────────────────
+
+export const rejectCall = async (req, res) => {
+  try {
+    const { callId } = req.params;
+    await callService.rejectCall(callId, req.user.id);
+    res.json({ success: true, message: 'Call rejected' });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+};
+
+// ── End / Hangup ─────────────────────────────────────────────────────────────
+
+export const endCall = async (req, res) => {
+  try {
+    const { callId } = req.params;
+
+    const user = await userRepository.findById(req.user.id);
+    if (!user) return res.status(401).json({ error: 'User not found' });
+
+    const result = await callService.endCall(callId, req.user.id, user.username);
+    res.json({ success: true, duration: result?.duration ?? 0 });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+};
+
+// ── History ──────────────────────────────────────────────────────────────────
+
+export const getCallHistory = async (req, res) => {
+  try {
+    const calls = await callService.getCallHistory(req.user.id);
+    res.json({ success: true, calls });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+};
+
+const callController = { initiateCall, acceptCall, rejectCall, endCall, getCallHistory };
+export default callController;// src/modules/calls/call.model.js
+class Call {
+  static validate(data) {
+    if (!data.callerId)       throw new Error('callerId is required');
+    if (!data.calleeId)       throw new Error('calleeId is required');
+    if (!data.callerUsername) throw new Error('callerUsername is required');
+    if (!data.calleeUsername) throw new Error('calleeUsername is required');
+    return true;
+  }
+
+  static toResponse(call) {
+    return {
+      callId:        call.callId,
+      callerUsername: call.callerUsername,
+      calleeUsername: call.calleeUsername,
+      status:        call.status,
+      initiatedAt:   call.initiatedAt,
+      answeredAt:    call.answeredAt,
+      endedAt:       call.endedAt,
+      duration:      call.duration,
+      endedBy:       call.endedBy,
+    };
+  }
+}
+
+export default Call;// src/modules/calls/call.repository.js
+import db from '../../config/db.js';
+import Call from './call.model.js';
+import { ObjectId } from 'mongodb';
+import crypto from 'crypto';
+
+class CallRepository {
+  constructor() {
+    this.getCollection = () => {
+      if (!db.db) throw new Error('Database not connected');
+      return db.db.collection('calls');
+    };
+  }
+
+  generateCallId() {
+    return `call_${crypto.randomBytes(8).toString('hex')}`;
+  }
+
+  async create({ callerId, callerUsername, calleeId, calleeUsername }) {
+    Call.validate({ callerId, calleeId, callerUsername, calleeUsername });
+
+    const call = {
+      callId:          this.generateCallId(),
+      callerId:        new ObjectId(callerId),
+      callerUsername,
+      calleeId:        new ObjectId(calleeId),
+      calleeUsername,
+      status:          'ringing',    // ringing | active | ended | rejected | missed
+      initiatedAt:     new Date(),
+      answeredAt:      null,
+      endedAt:         null,
+      duration:        null,         // seconds
+      endedBy:         null,         // 'caller' | 'callee'
+    };
+
+    await this.getCollection().insertOne(call);
+    console.log(`📞 Call record created: ${call.callId}`);
+    return call;
+  }
+
+  async findByCallId(callId) {
+    return this.getCollection().findOne({ callId });
+  }
+
+  async updateStatus(callId, status, extra = {}) {
+    return this.getCollection().updateOne(
+      { callId },
+      { $set: { status, ...extra } }
+    );
+  }
+
+  async endCall(callId, endedBy) {
+    const call = await this.findByCallId(callId);
+    if (!call) return null;
+
+    const duration = call.answeredAt
+      ? Math.round((Date.now() - new Date(call.answeredAt).getTime()) / 1000)
+      : 0;
+
+    await this.updateStatus(callId, 'ended', {
+      endedAt: new Date(),
+      endedBy,
+      duration,
+    });
+
+    return { ...call, duration };
+  }
+
+  // Active = ringing or connected
+  async findActiveByUser(userId) {
+    const id = new ObjectId(userId);
+    return this.getCollection().findOne({
+      $or: [{ callerId: id }, { calleeId: id }],
+      status: { $in: ['ringing', 'active'] },
+    });
+  }
+
+  async getHistory(userId, limit = 20) {
+    const id = new ObjectId(userId);
+    return this.getCollection()
+      .find({
+        $or: [{ callerId: id }, { calleeId: id }],
+        status: { $in: ['ended', 'rejected', 'missed'] },
+      })
+      .sort({ initiatedAt: -1 })
+      .limit(limit)
+      .toArray();
+  }
+
+  // Mark ringing calls as missed (called on disconnect)
+  async markMissed(calleeId) {
+    const id = new ObjectId(calleeId);
+    return this.getCollection().updateMany(
+      { calleeId: id, status: 'ringing' },
+      { $set: { status: 'missed', endedAt: new Date() } }
+    );
+  }
+
+  // Indexes — call from db.js createIndexes()
+  async createIndexes() {
+    await this.getCollection().createIndex({ callId: 1 }, { unique: true });
+    await this.getCollection().createIndex({ callerId: 1, initiatedAt: -1 });
+    await this.getCollection().createIndex({ calleeId: 1, initiatedAt: -1 });
+    await this.getCollection().createIndex({ status: 1 });
+  }
+}
+
+export default new CallRepository();// src/modules/calls/call.service.js
+import callRepository from './call.repository.js';
+import userRepository from '../user/user.repository.js';
+import socketServer   from '../../config/socket.js';
+
+class CallService {
+
+  // ── Initiate ──────────────────────────────────────────────────────────────
+
+  async initiateCall(callerId, callerUsername, calleeUsername) {
+    // Validate callee exists
+    const callee = await userRepository.findByUsername(calleeUsername);
+    if (!callee) throw new Error(`User "${calleeUsername}" not found`);
+    if (callee._id.toString() === callerId.toString())
+      throw new Error('You cannot call yourself');
+
+    // Check neither party is already in a call
+    const callerBusy = await callRepository.findActiveByUser(callerId);
+    if (callerBusy) throw new Error('You are already in a call. Use /hangup first.');
+
+    const calleeBusy = await callRepository.findActiveByUser(callee._id);
+    if (calleeBusy) throw new Error(`${calleeUsername} is already in a call`);
+
+    // Must be online
+    const calleeOnline = socketServer.connectedUsers.has(callee._id.toString());
+    if (!calleeOnline) throw new Error(`${calleeUsername} is not online`);
+
+    // Create DB record
+    const call = await callRepository.create({
+      callerId,
+      callerUsername,
+      calleeId:        callee._id,
+      calleeUsername,
+    });
+
+    // Notify callee's terminal
+    socketServer.io.to(`user:${callee._id}`).emit('call:incoming', {
+      callId:      call.callId,
+      from:        callerUsername,
+      callerId:    callerId.toString(),
+      initiatedAt: call.initiatedAt,
+    });
+
+    return call;
+  }
+
+  // ── Accept ────────────────────────────────────────────────────────────────
+
+  async acceptCall(callId, calleeId, calleeUsername) {
+    const call = await callRepository.findByCallId(callId);
+    if (!call)                                            throw new Error('Call not found');
+    if (call.calleeId.toString() !== calleeId.toString()) throw new Error('Unauthorized');
+    if (call.status !== 'ringing')                        throw new Error('Call is no longer ringing');
+
+    await callRepository.updateStatus(callId, 'active', { answeredAt: new Date() });
+
+    // Tell BOTH terminals to open browser popup
+    // with= is the name of the OTHER person shown in the popup
+    socketServer.io.to(`user:${call.callerId}`).emit('call:browser-open', {
+      callId,
+      role: 'caller',
+      with: calleeUsername,
+    });
+
+    socketServer.io.to(`user:${calleeId}`).emit('call:browser-open', {
+      callId,
+      role: 'callee',
+      with: call.callerUsername,
+    });
+
+    return call;
+  }
+
+  // ── Reject ────────────────────────────────────────────────────────────────
+
+  async rejectCall(callId, calleeId) {
+    const call = await callRepository.findByCallId(callId);
+    if (!call)                                            throw new Error('Call not found');
+    if (call.calleeId.toString() !== calleeId.toString()) throw new Error('Unauthorized');
+    if (call.status !== 'ringing')                        throw new Error('Call is no longer ringing');
+
+    await callRepository.updateStatus(callId, 'rejected', { endedAt: new Date() });
+
+    socketServer.io.to(`user:${call.callerId}`).emit('call:rejected', {
+      callId,
+      by: call.calleeUsername,
+    });
+
+    return call;
+  }
+
+  // ── End / Hangup ──────────────────────────────────────────────────────────
+
+  async endCall(callId, userId, username) {
+    const call = await callRepository.findByCallId(callId);
+    if (!call) throw new Error('Call not found');
+
+    const isCaller = call.callerId.toString() === userId.toString();
+    const isCallee = call.calleeId.toString() === userId.toString();
+    if (!isCaller && !isCallee) throw new Error('Unauthorized');
+
+    const endedBy = isCaller ? 'caller' : 'callee';
+    const result  = await callRepository.endCall(callId, endedBy);
+
+    // Notify the other party's terminal
+    const otherId = isCaller ? call.calleeId : call.callerId;
+    socketServer.io.to(`user:${otherId}`).emit('call:ended', {
+      callId,
+      by:       username,
+      duration: result.duration,
+    });
+
+    return result;
+  }
+
+  // ── History ───────────────────────────────────────────────────────────────
+
+  async getCallHistory(userId) {
+    return callRepository.getHistory(userId);
+  }
+}
+
+export default new CallService();// src/modules/calls/call.signaling.js
+//
+// Registers all WebRTC signaling events on a socket.
+// Called once per socket inside socket.js handleConnection().
+//
+// Signal flow:
+//   1. Browser A  → call:join  { callId, role:'caller' }
+//   2. Browser B  → call:join  { callId, role:'callee' }
+//   3. Server     → call:ready  (to caller, once both are in the room)
+//   4. Browser A  → call:offer  { callId, sdp }
+//   5. Server relays → Browser B
+//   6. Browser B  → call:answer { callId, sdp }
+//   7. Server relays → Browser A
+//   8. Both       ↔ call:ice    { callId, candidate }  (relayed by server)
+//   9. Either     → call:hangup { callId }
+//  10. Server relays hangup, terminal notified via call:ended
+
+export function registerCallEvents(socket, io) {
+
+  // ── Join call room ─────────────────────────────────────────────────────────
+  // Called by the browser popup as soon as it connects.
+
+  socket.on('call:join', ({ callId, role }) => {
+    if (!callId) return;
+
+    const room = `call:${callId}`;
+    socket.join(room);
+    socket.callId   = callId;
+    socket.callRole = role;
+
+    console.log(`📞 [${socket.username}] joined call room ${callId} as ${role}`);
+
+    // Once both caller and callee have opened their browsers, trigger the offer
+    const roomSockets = io.sockets.adapter.rooms.get(room);
+    if (roomSockets && roomSockets.size >= 2) {
+      // Emit call:ready to the CALLER so they create the SDP offer
+      const callerSocket = [...roomSockets].find(sid => {
+        const s = io.sockets.sockets.get(sid);
+        return s && s.callRole === 'caller';
+      });
+
+      if (callerSocket) {
+        io.to(callerSocket).emit('call:ready');
+        console.log(`✅ Both peers in ${callId} — emitted call:ready to caller`);
+      } else {
+        // Fallback: tell the other socket to start
+        socket.to(room).emit('call:ready');
+      }
+    }
+  });
+
+  // ── SDP offer (caller → callee) ────────────────────────────────────────────
+
+  socket.on('call:offer', ({ callId, sdp }) => {
+    if (!callId || !sdp) return;
+    socket.to(`call:${callId}`).emit('call:offer', { sdp });
+  });
+
+  // ── SDP answer (callee → caller) ───────────────────────────────────────────
+
+  socket.on('call:answer', ({ callId, sdp }) => {
+    if (!callId || !sdp) return;
+    socket.to(`call:${callId}`).emit('call:answer', { sdp });
+  });
+
+  // ── ICE candidates (both directions) ──────────────────────────────────────
+
+  socket.on('call:ice', ({ callId, candidate }) => {
+    if (!callId || !candidate) return;
+    socket.to(`call:${callId}`).emit('call:ice', { candidate });
+  });
+
+  // ── Hangup from browser ────────────────────────────────────────────────────
+  // Relay to the other peer's browser.
+  // The actual DB update + terminal notification happens via the
+  // POST /calls/:callId/end HTTP call that the browser also makes.
+
+  socket.on('call:hangup', ({ callId }) => {
+    if (!callId) return;
+    socket.to(`call:${callId}`).emit('call:hangup', { callId });
+    socket.leave(`call:${callId}`);
+  });
+
+  // ── Mute toggle (terminal /mute command → browser) ─────────────────────────
+  // Terminal emits call:mute, browser receives it and mutes the audio track.
+
+  socket.on('call:mute', ({ callId, muted }) => {
+    if (!callId) return;
+    // Emit to the call room so the browser popup picks it up
+    io.to(`call:${callId}`).emit('call:mute', { muted });
+  });
+}import encryptionService from '../../services/encryption.service.js';
 import keyManager from '../../crypto/keyManager.js';
 import messageEncryption from '../../crypto/messageEncryption.js';
 import userRepository from '../user/user.repository.js';
@@ -6861,7 +7501,18 @@ export const deleteFile = async (req, res) => {
     console.error('Delete file error:', error);
     res.status(400).json({ error: error.message });
   }
-};// src/modules/files/file.model.js
+};
+const fileController = {
+  uploadFile,
+  downloadFile,
+  getFileInfo,
+  getFilePreview,
+  getChatFiles,
+  getUserFiles,
+  deleteFile
+};
+
+export default fileController;// src/modules/files/file.model.js
 class File {
   static validate(fileData) {
     if (!fileData.fileName) {
@@ -6870,7 +7521,7 @@ class File {
     if (!fileData.fileSize || fileData.fileSize <= 0) {
       throw new Error('Invalid file size');
     }
-    if (!fileData.mimeType) {
+    if (!fileData.mimeType) {  // ← FIXED: was 'mimeType' not 'mime_type'
       throw new Error('MIME type is required');
     }
     if (!fileData.userId) {
@@ -6923,19 +7574,19 @@ class FileRepository {
   async create(fileData) {
     try {
       console.log('📁 Creating file record:', fileData.fileName);
-      
+
       File.validate(fileData);
-      
+
       const file = {
         ...fileData,
         createdAt: new Date(),
         updatedAt: new Date(),
         isDeleted: false
       };
-      
+
       const result = await this.getCollection().insertOne(file);
       console.log('✅ File record created:', result.insertedId);
-      
+
       return {
         _id: result.insertedId,
         ...file
@@ -7043,11 +7694,183 @@ import fileRepository from './file.repository.js';
 import storageService from '../../services/storage.service.js';
 import fileUtils from '../../utils/file.utils.js';
 import { fileConfig } from '../../config/file.config.js';
+import path from 'path';
+import mime from 'mime-types';
 
 class FileService {
-  async uploadFile(fileData, user, chat) {
+   async uploadFile(fileData, user, chat) {
     try {
-      const { buffer, originalname, mimetype, size } = fileData;
+      let { buffer, originalname, mimetype, size } = fileData;
+      
+      console.log('📁 File upload attempt:');
+      console.log(`   Original name: ${originalname}`);
+      console.log(`   Detected MIME type: ${mimetype}`);
+      console.log(`   File size: ${size} bytes`);
+      
+      // Manual mapping for common extensions when MIME is application/octet-stream
+      const ext = path.extname(originalname).toLowerCase();
+      const extensionMap = {
+        '.txt': 'text/plain',
+        '.log': 'text/plain',
+        '.js': 'text/javascript',
+        '.json': 'application/json',
+        '.html': 'text/html',
+        '.css': 'text/css',
+        '.md': 'text/markdown',
+        '.py': 'text/x-python',
+        '.java': 'text/x-java',
+        '.c': 'text/x-c',
+        '.cpp': 'text/x-c++',
+        '.h': 'text/x-c',
+        '.hpp': 'text/x-c++',
+        '.rb': 'text/x-ruby',
+        '.php': 'text/x-php',
+        '.go': 'text/x-go',
+        '.rs': 'text/x-rust',
+        '.swift': 'text/x-swift',
+        '.kt': 'text/x-kotlin',
+        '.ts': 'text/x-typescript',
+        '.yml': 'text/yaml',
+        '.yaml': 'text/yaml',
+        '.xml': 'text/xml',
+        '.sh': 'text/x-shellscript',
+        '.bat': 'text/x-batch',
+        '.ps1': 'text/x-powershell',
+        '.jpg': 'image/jpeg',
+        '.jpeg': 'image/jpeg',
+        '.png': 'image/png',
+        '.gif': 'image/gif',
+        '.webp': 'image/webp',
+        '.pdf': 'application/pdf',
+        '.zip': 'application/zip',
+        '.gz': 'application/x-gzip',
+        '.tar': 'application/x-tar',
+        '.rar': 'application/x-rar-compressed',
+        '.7z': 'application/x-7z-compressed'
+      };
+      
+      // If MIME is octet-stream, try to detect from extension
+      if (mimetype === 'application/octet-stream' && extensionMap[ext]) {
+        console.log(`   🔍 Detected from extension: ${extensionMap[ext]}`);
+        mimetype = extensionMap[ext];
+      }
+      
+      console.log(`   Final MIME type: ${mimetype}`);
+      
+      // Validate file
+      if (!fileUtils.isValidFileType(mimetype)) {
+        console.log('   Available MIME types:', Object.keys(fileConfig.allowedMimeTypes).slice(0, 10).join(', ') + '...');
+        throw new Error(`File type not allowed: ${mimetype}`);
+      }
+      
+      if (!fileUtils.isValidFileSize(size)) {
+        throw new Error(`File too large. Max size: ${fileUtils.formatFileSize(fileConfig.maxFileSize)}`);
+      }
+      
+      // Generate IDs
+      const fileId = fileUtils.generateFileId();
+      const shareCode = fileUtils.generateShareCode();
+      
+      // Save to storage
+      const storagePath = await storageService.saveFile(buffer, fileId, originalname);
+      
+      // Calculate expiry date
+      const expiresAt = new Date();
+      expiresAt.setDate(expiresAt.getDate() + fileConfig.fileExpirationDays);
+      
+      // Create database record - FIX: Use 'mimetype' not 'mimeType'
+      const fileRecord = await fileRepository.create({
+        fileId,
+        shareCode,
+        fileName: fileUtils.sanitizeFilename(originalname),
+        originalName: originalname,
+        fileSize: size,
+        formattedSize: fileUtils.formatFileSize(size),
+        mimeType: mimetype,  // ← FIXED: was 'mimeType' now 'mimetype'
+        fileType: fileUtils.getFileCategory(mimetype),
+        icon: fileUtils.getFileIcon(mimetype),
+        storagePath,
+        userId: user.id,
+        uploadedBy: user.username,
+        uploadedAt: new Date(),
+        expiresAt,
+        chatId: chat.id,
+        chatType: chat.type,
+        downloadCount: 0,
+        metadata: {
+          hasPreview: mimetype.startsWith('text/') || mimetype === 'application/pdf',
+          fileExtension: ext
+        }
+      });
+      
+      console.log(`✅ File uploaded: ${fileRecord.fileName} (${fileRecord.formattedSize})`);
+      
+      return {
+        fileId,
+        shareCode,
+        fileName: fileRecord.fileName,
+        fileSize: fileRecord.formattedSize,
+        mimeType: mimetype,  // ← FIXED
+        expiresAt
+      };
+    } catch (error) {
+      console.error('Error uploading file:', error);
+      throw error;
+    }
+  }
+
+
+  /*   async uploadFile(fileData, user, chat) {
+    try {
+
+    const { buffer, originalname, mimetype, size } = fileData;
+    
+    // DEBUG: Log the actual MIME type
+    console.log('📁 File upload attempt:');
+    console.log(`   Original name: ${originalname}`);
+    console.log(`   Detected MIME type: ${mimetype}`);
+    console.log(`   File size: ${size} bytes`);
+    
+    // Validate file
+    const isValidType = fileUtils.isValidFileType(mimetype);
+    console.log(`   Valid type: ${isValidType}`);
+    
+    if (!isValidType) {
+      // Check if we can determine type from extension
+      const ext = path.extname(originalname).toLowerCase();
+      console.log(`   File extension: ${ext}`);
+      
+      // Add common extensions mapping
+      const extensionMap = {
+        '.txt': 'text/plain',
+        '.js': 'text/javascript',
+        '.json': 'application/json',
+        '.html': 'text/html',
+        '.css': 'text/css',
+        '.md': 'text/x-markdown',
+        '.py': 'text/x-python',
+        '.java': 'text/x-java',
+        '.c': 'text/x-c',
+        '.cpp': 'text/x-c++',
+        '.h': 'text/x-c',
+        '.hpp': 'text/x-c++',
+        '.sh': 'text/x-sh',
+        '.bat': 'text/x-batch',
+        '.ps1': 'text/x-powershell'
+      };
+      
+      // If extension is known, suggest using it
+      if (extensionMap[ext]) {
+        console.log(`   💡 Tip: Add "${extensionMap[ext]}" to allowedMimeTypes in file.config.js`);
+      }
+      
+      throw new Error(`File type not allowed: ${mimetype || 'unknown'}`);
+    }
+    
+    if (!fileUtils.isValidFileSize(size)) {
+      throw new Error(`File too large. Max size: ${fileUtils.formatFileSize(fileConfig.maxFileSize)}`);
+    }
+       const { buffer, originalname, mimetype, size } = fileData;
       
       // Validate file
       if (!fileUtils.isValidFileType(mimetype)) {
@@ -7057,7 +7880,7 @@ class FileService {
       if (!fileUtils.isValidFileSize(size)) {
         throw new Error(`File too large. Max size: ${fileUtils.formatFileSize(fileConfig.maxFileSize)}`);
       }
-      
+ 
       // Generate IDs
       const fileId = fileUtils.generateFileId();
       const shareCode = fileUtils.generateShareCode();
@@ -7107,7 +7930,7 @@ class FileService {
       throw error;
     }
   }
-  
+   */
   async getFileByShareCode(shareCode) {
     const file = await fileRepository.findByShareCode(shareCode);
     
@@ -8450,8 +9273,7 @@ class SessionRepository
   }
 }
 
-export default new SessionRepository();// src/modules/sessions/session.service.js
-import sessionRepository from './session.repository.js';
+export default new SessionRepository();import sessionRepository from './session.repository.js';
 import userRepository from '../user/user.repository.js'; // ADD THIS IMPORT
 import tokenUtils from '../../utils/token.utils.js';
 import geoUtils from '../../utils/geo.utils.js';

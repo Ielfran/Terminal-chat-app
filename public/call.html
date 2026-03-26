@@ -1,0 +1,502 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Voice Call</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      background: #0d0d0d;
+      color: #e2e2e2;
+      height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      user-select: none;
+    }
+
+    .card {
+      background: #181818;
+      border: 1px solid #2a2a2a;
+      border-radius: 20px;
+      padding: 44px 36px 36px;
+      width: 300px;
+      text-align: center;
+    }
+
+    /* Pulsing ring animation when ringing */
+    .avatar-wrap {
+      position: relative;
+      width: 88px;
+      height: 88px;
+      margin: 0 auto 20px;
+    }
+    .avatar-ring {
+      position: absolute;
+      inset: -8px;
+      border-radius: 50%;
+      border: 2px solid #3a7bd5;
+      opacity: 0;
+      animation: ring-pulse 1.8s ease-out infinite;
+    }
+    .avatar-ring:nth-child(2) { animation-delay: 0.6s; }
+    .avatar-ring:nth-child(3) { animation-delay: 1.2s; }
+    @keyframes ring-pulse {
+      0%   { transform: scale(1);    opacity: 0.5; }
+      100% { transform: scale(1.55); opacity: 0; }
+    }
+    .avatar-ring.stop { animation: none; }
+
+    .avatar {
+      position: relative;
+      width: 88px;
+      height: 88px;
+      border-radius: 50%;
+      background: #252525;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 36px;
+      border: 2px solid #333;
+      z-index: 1;
+    }
+    .avatar.connected { border-color: #2ecc71; }
+
+    .peer-name {
+      font-size: 22px;
+      font-weight: 600;
+      margin-bottom: 6px;
+      color: #f0f0f0;
+    }
+    .status {
+      font-size: 13px;
+      color: #666;
+      min-height: 20px;
+      margin-bottom: 28px;
+      transition: opacity 0.3s;
+    }
+
+    /* Live call timer */
+    .timer {
+      font-size: 32px;
+      font-weight: 300;
+      letter-spacing: 3px;
+      color: #e2e2e2;
+      margin-bottom: 28px;
+      display: none;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Audio level bar */
+    .level-bar {
+      display: none;
+      height: 3px;
+      background: #252525;
+      border-radius: 2px;
+      margin-bottom: 24px;
+      overflow: hidden;
+    }
+    .level-fill {
+      height: 100%;
+      width: 0%;
+      background: #2ecc71;
+      border-radius: 2px;
+      transition: width 0.1s;
+    }
+
+    /* Controls */
+    .controls {
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      gap: 20px;
+    }
+
+    .btn {
+      width: 58px;
+      height: 58px;
+      border-radius: 50%;
+      border: none;
+      cursor: pointer;
+      font-size: 22px;
+      transition: transform 0.1s, background 0.2s;
+      outline: none;
+    }
+    .btn:hover  { opacity: 0.85; }
+    .btn:active { transform: scale(0.90); }
+
+    .btn-mute    { background: #2a2a2a; color: #e2e2e2; }
+    .btn-mute.muted { background: #c0392b; }
+
+    .btn-speaker { background: #2a2a2a; color: #e2e2e2; }
+    .btn-speaker.off { background: #555; }
+
+    .btn-hangup  { background: #c0392b; color: #fff; font-size: 20px; }
+
+    /* Quality indicator (shown when connected) */
+    .quality {
+      margin-top: 22px;
+      font-size: 11px;
+      color: #444;
+      display: none;
+    }
+
+    /* Error state */
+    .error-msg {
+      display: none;
+      margin-top: 16px;
+      padding: 10px 14px;
+      background: #2a1a1a;
+      border: 1px solid #5a2020;
+      border-radius: 8px;
+      font-size: 12px;
+      color: #e87878;
+      text-align: left;
+      line-height: 1.5;
+    }
+  </style>
+</head>
+<body>
+<div class="card">
+  <div class="avatar-wrap">
+    <div class="avatar-ring" id="ring1"></div>
+    <div class="avatar-ring" id="ring2"></div>
+    <div class="avatar-ring" id="ring3"></div>
+    <div class="avatar" id="avatar">👤</div>
+  </div>
+
+  <div class="peer-name" id="peer-name">Connecting…</div>
+  <div class="status"    id="status">Setting up call</div>
+  <div class="timer"     id="timer">00:00</div>
+
+  <div class="level-bar" id="level-bar">
+    <div class="level-fill" id="level-fill"></div>
+  </div>
+
+  <div class="controls">
+    <button class="btn btn-mute"    id="mute-btn"    title="Mute / unmute" onclick="toggleMute()">🎙️</button>
+    <button class="btn btn-hangup"  id="hangup-btn"  title="End call"      onclick="hangup()">📵</button>
+    <button class="btn btn-speaker" id="speaker-btn" title="Toggle speaker" onclick="toggleSpeaker()">🔊</button>
+  </div>
+
+  <div class="quality" id="quality"></div>
+  <div class="error-msg" id="error-msg"></div>
+</div>
+
+<!-- Remote audio element (hidden) -->
+<audio id="remote-audio" autoplay playsinline></audio>
+
+<!-- Load socket.io from CDN — matches your server version -->
+<script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+<script>
+  // ── Parse URL params ─────────────────────────────────────────────────────
+
+  const params  = new URLSearchParams(location.search);
+  const CALL_ID = params.get('callId');
+  const TOKEN   = params.get('token');
+  const ROLE    = params.get('role');       // 'caller' | 'callee'
+  const WITH    = decodeURIComponent(params.get('with') || 'Unknown');
+
+  if (!CALL_ID || !TOKEN || !ROLE) {
+    showError('Missing call parameters. Close this window and try again.');
+  }
+
+  // ── ICE servers (mirrors server webrtc.config.js) ────────────────────────
+
+  const ICE_SERVERS = [
+    { urls: 'stun:stun.cloudflare.com:3478' },
+    { urls: 'stun:stun.l.google.com:19302' },
+  ];
+
+  // ── State ────────────────────────────────────────────────────────────────
+
+  let pc             = null;
+  let localStream    = null;
+  let audioContext   = null;
+  let analyser       = null;
+  let muted          = false;
+  let speakerEnabled = true;
+  let timerSec       = 0;
+  let timerInterval  = null;
+  let levelInterval  = null;
+  let connected      = false;
+
+  // ── UI helpers ────────────────────────────────────────────────────────────
+
+  function $id(id) { return document.getElementById(id); }
+
+  function setStatus(msg) {
+    $id('status').textContent = msg;
+    $id('status').style.display = 'block';
+    console.log('[status]', msg);
+  }
+
+  function showError(msg) {
+    $id('error-msg').textContent = msg;
+    $id('error-msg').style.display = 'block';
+  }
+
+  function stopRings() {
+    ['ring1','ring2','ring3'].forEach(id => $id(id).classList.add('stop'));
+  }
+
+  function startTimer() {
+    $id('timer').style.display   = 'block';
+    $id('status').style.display  = 'none';
+    $id('level-bar').style.display = 'block';
+    timerInterval = setInterval(() => {
+      timerSec++;
+      const m = String(Math.floor(timerSec / 60)).padStart(2,'0');
+      const s = String(timerSec % 60).padStart(2,'0');
+      $id('timer').textContent = `${m}:${s}`;
+    }, 1000);
+  }
+
+  function stopTimer() { clearInterval(timerInterval); }
+  function stopLevel() { clearInterval(levelInterval); }
+
+  function startLevelMeter() {
+    if (!localStream) return;
+    try {
+      audioContext = new AudioContext();
+      analyser     = audioContext.createAnalyser();
+      analyser.fftSize = 256;
+      const src = audioContext.createMediaStreamSource(localStream);
+      src.connect(analyser);
+      const data = new Uint8Array(analyser.frequencyBinCount);
+      levelInterval = setInterval(() => {
+        analyser.getByteFrequencyData(data);
+        const avg = data.reduce((a,b) => a+b, 0) / data.length;
+        $id('level-fill').style.width = Math.min(100, avg * 2) + '%';
+      }, 80);
+    } catch {}
+  }
+
+  // ── Socket.IO connection ─────────────────────────────────────────────────
+
+  const socket = io('http://localhost:3000', {
+    auth:       { token: TOKEN },
+    transports: ['websocket'],
+  });
+
+  socket.on('connect', () => {
+    $id('peer-name').textContent = WITH;
+    setStatus(ROLE === 'caller' ? 'Waiting for other side…' : 'Connecting…');
+    // Join the WebRTC signaling room for this call
+    socket.emit('call:join', { callId: CALL_ID, role: ROLE });
+  });
+
+  socket.on('connect_error', (err) => {
+    setStatus('Connection error');
+    showError('Could not connect to server: ' + err.message);
+  });
+
+  // Server tells the CALLER that both browsers are open — start the offer
+  socket.on('call:ready', async () => {
+    if (ROLE !== 'caller') return;
+    setStatus('Starting audio…');
+    try {
+      await startMedia();
+      await createOffer();
+    } catch (err) {
+      showError('Microphone error: ' + err.message);
+    }
+  });
+
+  // CALLEE receives the offer
+  socket.on('call:offer', async ({ sdp }) => {
+    if (ROLE !== 'callee') return;
+    setStatus('Incoming call…');
+    try {
+      await startMedia();
+      await handleOffer(sdp);
+    } catch (err) {
+      showError('Microphone error: ' + err.message);
+    }
+  });
+
+  // CALLER receives the answer
+  socket.on('call:answer', async ({ sdp }) => {
+    if (ROLE !== 'caller' || !pc) return;
+    try {
+      await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+    } catch (err) {
+      showError('SDP error: ' + err.message);
+    }
+  });
+
+  // ICE candidate exchange
+  socket.on('call:ice', async ({ candidate }) => {
+    if (!pc || !candidate) return;
+    try { await pc.addIceCandidate(new RTCIceCandidate(candidate)); } catch {}
+  });
+
+  // Other peer hung up
+  socket.on('call:hangup', () => {
+    setStatus('Call ended by other party');
+    stopRings();
+    cleanup();
+    setTimeout(() => window.close(), 1800);
+  });
+
+  // Mute command from terminal (/mute)
+  socket.on('call:mute', ({ muted: m }) => {
+    muted = m;
+    applyMute();
+    $id('mute-btn').classList.toggle('muted', muted);
+    $id('mute-btn').textContent = muted ? '🔇' : '🎙️';
+  });
+
+  // ── WebRTC helpers ────────────────────────────────────────────────────────
+
+  async function startMedia() {
+    localStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, sampleRate: 48000 },
+      video: false,
+    });
+  }
+
+  function buildPeerConnection() {
+    pc = new RTCPeerConnection({ iceServers: ICE_SERVERS, iceCandidatePoolSize: 10 });
+
+    // Add local audio tracks
+    localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
+
+    // Play remote audio when tracks arrive
+    pc.ontrack = (event) => {
+      const audio = $id('remote-audio');
+      if (audio.srcObject !== event.streams[0]) {
+        audio.srcObject = event.streams[0];
+      }
+    };
+
+    // Relay ICE candidates through the server
+    pc.onicecandidate = (event) => {
+      if (event.candidate) {
+        socket.emit('call:ice', { callId: CALL_ID, candidate: event.candidate });
+      }
+    };
+
+    // Track connection state
+    pc.oniceconnectionstatechange = () => {
+      const state = pc.iceConnectionState;
+      console.log('[ICE]', state);
+
+      if (state === 'connected' || state === 'completed') {
+        if (!connected) {
+          connected = true;
+          stopRings();
+          $id('avatar').classList.add('connected');
+          $id('quality').style.display = 'block';
+          setStatus('Connected');
+          startTimer();
+          startLevelMeter();
+          updateQuality();
+        }
+      } else if (state === 'failed') {
+        setStatus('Connection failed — try again');
+        showError('WebRTC ICE failed. Both parties may be behind restrictive NAT. Consider setting up a TURN server.');
+      } else if (state === 'disconnected') {
+        setStatus('Reconnecting…');
+      } else if (state === 'closed') {
+        setStatus('Call ended');
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      console.log('[PC]', pc.connectionState);
+    };
+
+    return pc;
+  }
+
+  async function createOffer() {
+    buildPeerConnection();
+    const offer = await pc.createOffer({ offerToReceiveAudio: true });
+    await pc.setLocalDescription(offer);
+    socket.emit('call:offer', { callId: CALL_ID, sdp: pc.localDescription });
+    setStatus('Ringing…');
+  }
+
+  async function handleOffer(sdp) {
+    buildPeerConnection();
+    await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+    socket.emit('call:answer', { callId: CALL_ID, sdp: pc.localDescription });
+    setStatus('Connecting…');
+  }
+
+  // ── Quality stats (shown at bottom of card) ───────────────────────────────
+
+  async function updateQuality() {
+    if (!pc || !connected) return;
+    try {
+      const stats = await pc.getStats();
+      stats.forEach(report => {
+        if (report.type === 'inbound-rtp' && report.kind === 'audio') {
+          const loss = report.packetsLost || 0;
+          const total = (report.packetsReceived || 0) + loss;
+          const pct = total > 0 ? Math.round((loss / total) * 100) : 0;
+          const jitter = report.jitter ? Math.round(report.jitter * 1000) : 0;
+          $id('quality').textContent = `jitter ${jitter}ms · loss ${pct}%`;
+        }
+      });
+    } catch {}
+    setTimeout(updateQuality, 5000);
+  }
+
+  // ── Controls ──────────────────────────────────────────────────────────────
+
+  function toggleMute() {
+    muted = !muted;
+    applyMute();
+    $id('mute-btn').classList.toggle('muted', muted);
+    $id('mute-btn').textContent = muted ? '🔇' : '🎙️';
+    socket.emit('call:mute', { callId: CALL_ID, muted });
+  }
+
+  function applyMute() {
+    if (localStream) {
+      localStream.getAudioTracks().forEach(t => { t.enabled = !muted; });
+    }
+  }
+
+  function toggleSpeaker() {
+    speakerEnabled = !speakerEnabled;
+    const audio = $id('remote-audio');
+    audio.muted = !speakerEnabled;
+    $id('speaker-btn').classList.toggle('off', !speakerEnabled);
+    $id('speaker-btn').textContent = speakerEnabled ? '🔊' : '🔇';
+  }
+
+  function hangup() {
+    // Tell other browser peer
+    socket.emit('call:hangup', { callId: CALL_ID });
+
+    // Tell server to update DB + notify other terminal
+    fetch(`http://localhost:3000/calls/${CALL_ID}/end`, {
+      method:  'POST',
+      headers: { Authorization: `Bearer ${TOKEN}` },
+    }).catch(() => {});
+
+    cleanup();
+    setTimeout(() => window.close(), 500);
+  }
+
+  function cleanup() {
+    stopTimer();
+    stopLevel();
+    if (pc)          { pc.close();  pc = null; }
+    if (localStream) { localStream.getTracks().forEach(t => t.stop()); localStream = null; }
+    if (audioContext){ audioContext.close(); audioContext = null; }
+  }
+
+  // Cleanup on tab close
+  window.addEventListener('beforeunload', cleanup);
+</script>
+</body>
+</html>

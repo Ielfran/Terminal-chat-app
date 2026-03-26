@@ -9,14 +9,27 @@ import encryptionController from './modules/encryption/encryption.controller.js'
 import userRepository from './modules/user/user.repository.js';
 import messageRepository from './modules/message/message.repository.js';
 import fileController from './modules/files/file.controller.js';
+import callController from './modules/calls/call.controller.js';
+import { fileURLToPath } from 'url';
+import path from 'path';
 
 const app = express();
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 app.use(express.json());
 
 app.use((req, res, next) => {
   console.log(`${new Date().toISOString()} - ${req.method} ${req.path}`);
   next();
+});
+
+// ── Static files — serves public/call.html at /call ──────────────────────────
+app.use(express.static(path.join(__dirname, '../public')));
+
+// ── Call browser popup route ──────────────────────────────────────────────────
+// Must be BEFORE the 404 handler. Serves the WebRTC call UI HTML page.
+app.get('/call', (req, res) => {
+  res.sendFile(path.join(__dirname, '../public/call.html'));
 });
 
 // ── Public Auth Routes ────────────────────────────────────────────────────────
@@ -56,16 +69,23 @@ app.post('/encryption/decrypt',           requireAuth, encryptionController.decr
 app.get('/encryption/fingerprint',        requireAuth, encryptionController.getFingerprint);
 app.post('/encryption/verify',            requireAuth, encryptionController.verify);
 
-// File Sharing Routes
-app.post('/files/upload', requireAuth, fileController.uploadFile);
-app.get('/files/download/:shareCode', requireAuth, fileController.downloadFile);
-app.get('/files/info/:shareCode', requireAuth, fileController.getFileInfo);
-app.get('/files/preview/:fileId', requireAuth, fileController.getFilePreview);
-app.get('/files/chat/:chatId/:chatType', requireAuth, fileController.getChatFiles);
-app.get('/files/user', requireAuth, fileController.getUserFiles);
-app.delete('/files/:fileId', requireAuth, fileController.deleteFile);
+// ── File Sharing Routes ───────────────────────────────────────────────────────
+app.post('/files/upload',                  requireAuth, fileController.uploadFile);
+app.get('/files/download/:shareCode',      requireAuth, fileController.downloadFile);
+app.get('/files/info/:shareCode',          requireAuth, fileController.getFileInfo);
+app.get('/files/preview/:fileId',          requireAuth, fileController.getFilePreview);
+app.get('/files/chat/:chatId/:chatType',   requireAuth, fileController.getChatFiles);
+app.get('/files/user',                     requireAuth, fileController.getUserFiles);
+app.delete('/files/:fileId',              requireAuth, fileController.deleteFile);
 
-// Public key lookup — needed by client before encrypting each message
+// ── Call Routes ───────────────────────────────────────────────────────────────
+app.post('/calls/initiate',           requireAuth, callController.initiateCall);
+app.post('/calls/:callId/accept',     requireAuth, callController.acceptCall);
+app.post('/calls/:callId/reject',     requireAuth, callController.rejectCall);
+app.post('/calls/:callId/end',        requireAuth, callController.endCall);
+app.get('/calls/history',             requireAuth, callController.getCallHistory);
+
+// ── Public key lookup ─────────────────────────────────────────────────────────
 app.get('/encryption/public-key/:userId', requireAuth, async (req, res) => {
   try {
     const publicKey = await userRepository.getPublicKey(req.params.userId);
@@ -87,19 +107,6 @@ app.get('/users', requireAuth, async (req, res) => {
 });
 
 // ── Server-side search (room / group plain-text messages) ─────────────────────
-//
-// GET /search
-//   q        — search term
-//   chatId   — restrict to a specific chat
-//   chatType — room | group | personal
-//   sender   — filter by sender name (partial, case-insensitive)
-//   from     — ISO date, earliest message
-//   to       — ISO date, latest message
-//   limit    — max results (default 20, max 50)
-//
-// NOTE: personal chat messages are encrypted (content: null) and are
-// intentionally not returned here. The client fetches them via
-// GET /chat/:chatId/messages and decrypts them locally.
 app.get('/search', requireAuth, async (req, res) => {
   try {
     const { q, chatId, chatType, sender, from, to, limit: rawLimit } = req.query;
@@ -139,23 +146,6 @@ app.get('/search', requireAuth, async (req, res) => {
 });
 
 // ── Chat message fetch for client-side decryption search ─────────────────────
-//
-// GET /chat/:chatId/messages
-//
-// Returns ALL messages for a chat (including encrypted ones) so the client
-// can decrypt them locally and search through the plaintext.
-//
-// Query params:
-//   chatType — required: personal | group | room
-//   from     — ISO date (optional) — filter to this date range
-//   to       — ISO date (optional)
-//   limit    — max messages to return (default 500, max 1000)
-//
-// Security: the user must be a participant of the chat.
-// For a personal chat the chatId is a sorted-pair of the two user IDs
-// (e.g. "userId1_userId2"), so we verify the requesting user is one of them.
-// For group chats we rely on the fact that only authenticated users can call
-// this endpoint (requireAuth) — add group membership checks if needed.
 app.get('/chat/:chatId/messages', requireAuth, async (req, res) => {
   try {
     const { chatId } = req.params;
@@ -166,7 +156,6 @@ app.get('/chat/:chatId/messages', requireAuth, async (req, res) => {
       return res.status(400).json({ error: 'chatType is required' });
     }
 
-    // For personal chats, verify the requesting user is actually a participant
     if (chatType === 'personal') {
       const userIds = chatId.split('_');
       if (!userIds.includes(requestingUserId)) {
@@ -183,8 +172,6 @@ app.get('/chat/:chatId/messages', requireAuth, async (req, res) => {
       { from, to }
     );
 
-    // Return the full message documents so the client can pick the correct
-    // encrypted bundle (encryptedContent vs encryptedContentForSender).
     const formatted = messages.map(msg => ({
       id:                        msg._id.toString(),
       senderId:                  msg.senderId?.toString(),
