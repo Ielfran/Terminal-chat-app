@@ -55,7 +55,15 @@ async function startServer() {
         server.on('error', (error) => {
             console.error('❌ Server error:', error);
         });
-
+        
+        if (process.env.AI_ENABLED === 'true') {
+          const botInitialized = await botSessionService.initialize();
+          if (botInitialized) {
+            console.log('🤖 AI Bot initialized and ready');
+          } else {
+            console.log('⚠️ AI Bot initialization failed - run "npm run create-bot" first');
+          }
+        }
     } catch (err) {
         console.error('❌ Failed to start server:', err);
         process.exit(1);

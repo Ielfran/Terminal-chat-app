@@ -4,6 +4,8 @@ import authService       from '../modules/auth/auth.service.js';
 import messageRepository from '../modules/message/message.repository.js';
 import rateLimiter       from '../middleware/rate-limiter.js';
 import { registerCallEvents } from '../modules/calls/call.signaling.js';
+import aiMessageHandler from '../modules/ai/ai.message.handler.js';
+import botSessionService from '../services/bot-session.service.js';
 
 class SocketServer {
   constructor() {
@@ -467,6 +469,42 @@ class SocketServer {
         socket.emit('error', { message: 'Failed to leave room: ' + err.message });
       }
     });
+
+    // In the 'send-message' handler, after saving the message but before broadcasting
+  socket.on('send-message', async ({ chatId, chatType, content, selfContent, isEncrypted }) => {
+    // ... existing code ...
+
+    // After saving the message, check if it's for the AI
+    const isAIMessage = await aiMessageHandler.handleMessage(socket, {
+      chatId, chatType, content, selfContent, isEncrypted
+    });
+
+    // If it's an AI message, we still want to broadcast it normally
+    // But the AI handler will also send a response
+
+    // ... rest of existing code ...
+  });
+
+  // Add new AI-specific socket events
+  socket.on('ai:reset', async (data) => {
+    try {
+      const { chatId } = data;
+      const result = await aiMessageHandler.resetConversation(chatId, socket.userId);
+      socket.emit('ai:reset-confirm', result);
+    } catch (error) {
+      socket.emit('error', { message: error.message });
+    }
+  });
+
+  socket.on('ai:stats', async (data) => {
+    try {
+      const { chatId } = data;
+      const stats = await aiMessageHandler.getConversationStats(chatId);
+      socket.emit('ai:stats', stats || { message: 'No active conversation' });
+    } catch (error) {
+      socket.emit('error', { message: error.message });
+    }
+  });
 
     // ── Disconnect ────────────────────────────────────────────────────────────
 

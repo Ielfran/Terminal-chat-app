@@ -958,6 +958,83 @@ const formatFileSize = (bytes) => {
 
 
 
+/* AI stuff */
+async function sendAIMessage(message) {
+    // Check if we're already in a personal chat with AI
+    const botUsername = 'AI_Assistant'; // or from config
+    
+    if (currentChat.type === 'personal' && currentChat.recipientId) {
+        // Get user info to check if it's the bot
+        const botUser = availablePersonalChats.find(u => u.name === botUsername);
+        
+        if (currentChat.recipientId === botUser?.id) {
+            // Already in AI chat, send directly
+            sendMessage(message);
+            return;
+        }
+    }
+    
+    // Start new AI chat
+    console.log(`🤖 Starting AI conversation...`);
+    
+    // Find bot user
+    const botUser = availablePersonalChats.find(u => u.name === botUsername);
+    
+    if (!botUser) {
+        console.log('❌ AI Assistant not found. Run "npm run create-bot" on server.');
+        return;
+    }
+    
+    // Start personal chat with AI
+    startPersonalChat(botUser.id);
+    
+    // Wait a bit for chat to initialize
+    setTimeout(() => {
+        sendMessage(message);
+    }, 500);
+}
+
+async function resetAIConversation() {
+    if (!socket || !socket.connected) {
+        console.log('❌ Not connected to chat server');
+        return;
+    }
+    
+    socket.emit('ai:reset', { chatId: currentChat.id });
+    
+    socket.once('ai:reset-confirm', (data) => {
+        if (data.success) {
+            console.log('🤖 AI conversation reset successfully');
+        } else {
+            console.log(`❌ ${data.message}`);
+        }
+    });
+}
+
+async function getAIStats() {
+    if (!socket || !socket.connected) {
+        console.log('❌ Not connected to chat server');
+        return;
+    }
+    
+    socket.emit('ai:stats', { chatId: currentChat.id });
+    
+    socket.once('ai:stats', (stats) => {
+        if (stats && stats.messageCount !== undefined) {
+            console.log('\n🤖 AI CONVERSATION STATS');
+            console.log('━'.repeat(40));
+            console.log(`Messages exchanged: ${stats.messageCount}`);
+            console.log(`Started: ${new Date(stats.createdAt).toLocaleString()}`);
+            console.log(`Last activity: ${new Date(stats.lastActivity).toLocaleString()}`);
+            console.log(`Duration: ${stats.age} minutes`);
+            console.log('━'.repeat(40));
+        } else {
+            console.log('📭 No active AI conversation');
+        }
+    });
+}
+
+
 // ── WebSocket ─────────────────────────────────────────────────────────────────
 
 const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) => {
@@ -1363,7 +1440,12 @@ const handleCommand = async (command) => {
       console.log('  /hangup                   - hangup the call');
       console.log('  /mute                     - mute the audio');
       console.log('  /call-history             - list all the calls in history');
-      
+            
+      console.log('\n🔐 AI commands:');
+      console.log('  /ai                       - Initiate the AI usage');
+      console.log('  /ai-reset                 - Reset the AI');
+      console.log('  /ai-stats                 - AI-stats regarding the AI used');
+
       console.log('\n🔐 SESSION:');
       console.log('  /devices                  - Active sessions');
       console.log('  /devices details <id>     - Session details');
@@ -1627,6 +1709,22 @@ const handleCommand = async (command) => {
       await listFiles();
       break;
 
+    case '/ai':
+        if (!parts[1]) {
+            console.log('❌ Usage: /ai <message>');
+            break;
+        }
+        await sendAIMessage(parts.slice(1).join(' '));
+        break;
+      
+    case '/ai-reset':
+        await resetAIConversation();
+        break;
+      
+    case '/ai-stats':
+        await getAIStats();
+        break;
+    
     default:
       console.log('❌ Unknown command. Type /help for available commands.');
   }

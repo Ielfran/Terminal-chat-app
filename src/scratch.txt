@@ -23,7 +23,14 @@ app.use((req, res, next) => {
   next();
 });
 
+// ── Static files — serves public/call.html at /call ──────────────────────────
 app.use(express.static(path.join(__dirname, '../public')));
+
+// ── Call browser popup route ──────────────────────────────────────────────────
+// Must be BEFORE the 404 handler. Serves the WebRTC call UI HTML page.
+app.get('/call', (req, res) => {
+  res.sendFile(path.join(__dirname, '../public/call.html'));
+});
 
 // ── Public Auth Routes ────────────────────────────────────────────────────────
 app.post('/register', rateLimiter.httpLimiter('register_ip'), authController.register);
@@ -62,16 +69,23 @@ app.post('/encryption/decrypt',           requireAuth, encryptionController.decr
 app.get('/encryption/fingerprint',        requireAuth, encryptionController.getFingerprint);
 app.post('/encryption/verify',            requireAuth, encryptionController.verify);
 
-// File Sharing Routes
-app.post('/files/upload', requireAuth, fileController.uploadFile);
-app.get('/files/download/:shareCode', requireAuth, fileController.downloadFile);
-app.get('/files/info/:shareCode', requireAuth, fileController.getFileInfo);
-app.get('/files/preview/:fileId', requireAuth, fileController.getFilePreview);
-app.get('/files/chat/:chatId/:chatType', requireAuth, fileController.getChatFiles);
-app.get('/files/user', requireAuth, fileController.getUserFiles);
-app.delete('/files/:fileId', requireAuth, fileController.deleteFile);
+// ── File Sharing Routes ───────────────────────────────────────────────────────
+app.post('/files/upload',                  requireAuth, fileController.uploadFile);
+app.get('/files/download/:shareCode',      requireAuth, fileController.downloadFile);
+app.get('/files/info/:shareCode',          requireAuth, fileController.getFileInfo);
+app.get('/files/preview/:fileId',          requireAuth, fileController.getFilePreview);
+app.get('/files/chat/:chatId/:chatType',   requireAuth, fileController.getChatFiles);
+app.get('/files/user',                     requireAuth, fileController.getUserFiles);
+app.delete('/files/:fileId',              requireAuth, fileController.deleteFile);
 
-// Public key lookup — needed by client before encrypting each message
+// ── Call Routes ───────────────────────────────────────────────────────────────
+app.post('/calls/initiate',           requireAuth, callController.initiateCall);
+app.post('/calls/:callId/accept',     requireAuth, callController.acceptCall);
+app.post('/calls/:callId/reject',     requireAuth, callController.rejectCall);
+app.post('/calls/:callId/end',        requireAuth, callController.endCall);
+app.get('/calls/history',             requireAuth, callController.getCallHistory);
+
+// ── Public key lookup ─────────────────────────────────────────────────────────
 app.get('/encryption/public-key/:userId', requireAuth, async (req, res) => {
   try {
     const publicKey = await userRepository.getPublicKey(req.params.userId);
@@ -93,19 +107,6 @@ app.get('/users', requireAuth, async (req, res) => {
 });
 
 // ── Server-side search (room / group plain-text messages) ─────────────────────
-//
-// GET /search
-//   q        — search term
-//   chatId   — restrict to a specific chat
-//   chatType — room | group | personal
-//   sender   — filter by sender name (partial, case-insensitive)
-//   from     — ISO date, earliest message
-//   to       — ISO date, latest message
-//   limit    — max results (default 20, max 50)
-//
-// NOTE: personal chat messages are encrypted (content: null) and are
-// intentionally not returned here. The client fetches them via
-// GET /chat/:chatId/messages and decrypts them locally.
 app.get('/search', requireAuth, async (req, res) => {
   try {
     const { q, chatId, chatType, sender, from, to, limit: rawLimit } = req.query;
@@ -145,23 +146,6 @@ app.get('/search', requireAuth, async (req, res) => {
 });
 
 // ── Chat message fetch for client-side decryption search ─────────────────────
-//
-// GET /chat/:chatId/messages
-//
-// Returns ALL messages for a chat (including encrypted ones) so the client
-// can decrypt them locally and search through the plaintext.
-//
-// Query params:
-//   chatType — required: personal | group | room
-//   from     — ISO date (optional) — filter to this date range
-//   to       — ISO date (optional)
-//   limit    — max messages to return (default 500, max 1000)
-//
-// Security: the user must be a participant of the chat.
-// For a personal chat the chatId is a sorted-pair of the two user IDs
-// (e.g. "userId1_userId2"), so we verify the requesting user is one of them.
-// For group chats we rely on the fact that only authenticated users can call
-// this endpoint (requireAuth) — add group membership checks if needed.
 app.get('/chat/:chatId/messages', requireAuth, async (req, res) => {
   try {
     const { chatId } = req.params;
@@ -172,7 +156,6 @@ app.get('/chat/:chatId/messages', requireAuth, async (req, res) => {
       return res.status(400).json({ error: 'chatType is required' });
     }
 
-    // For personal chats, verify the requesting user is actually a participant
     if (chatType === 'personal') {
       const userIds = chatId.split('_');
       if (!userIds.includes(requestingUserId)) {
@@ -189,8 +172,6 @@ app.get('/chat/:chatId/messages', requireAuth, async (req, res) => {
       { from, to }
     );
 
-    // Return the full message documents so the client can pick the correct
-    // encrypted bundle (encryptedContent vs encryptedContentForSender).
     const formatted = messages.map(msg => ({
       id:                        msg._id.toString(),
       senderId:                  msg.senderId?.toString(),
@@ -252,18 +233,6 @@ app.use((err, req, res, next) => {
   console.error('Server error:', err);
   res.status(500).json({ error: 'Internal server error' });
 });
-
-
-app.get('/call', (req, res) => {
-  res.sendFile(path.join(__dirname, '../public/call.html'));
-});
-
-// --- add call routes (before the 404 handler at the bottom) ---
-app.post('/calls/initiate',          requireAuth, callController.initiateCall);
-app.post('/calls/:callId/accept',    requireAuth, callController.acceptCall);
-app.post('/calls/:callId/reject',    requireAuth, callController.rejectCall);
-app.post('/calls/:callId/end',       requireAuth, callController.endCall);
-app.get('/calls/history',            requireAuth, callController.getCallHistory);
 
 export default app;const WebSocket = require('ws');
 const readline = require('readline');
@@ -2797,27 +2766,30 @@ class ChatDatabase
     try {
       console.log('🔧 Creating indexes...');
 
-      // Message indexes
+      // ── Messages ────────────────────────────────────────────────────────────
       await this.db.collection('messages').createIndex({ chatId: 1, chatType: 1, createdAt: -1 });
       await this.db.collection('messages').createIndex({ roomId: 1, createdAt: -1 });
-
-      // Full-text search index — covers content and senderName.
-      // MongoDB only allows one $text index per collection.
-      // Encrypted messages have content: null so they are naturally excluded.
       await this.db.collection('messages').createIndex(
         { content: 'text', senderName: 'text' },
         { name: 'messages_text_search', default_language: 'english' }
       );
 
-      // Session indexes
+      // ── Sessions ─────────────────────────────────────────────────────────────
       await this.db.collection('sessions').createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
       await this.db.collection('sessions').createIndex({ userId: 1, isActive: 1 });
       await this.db.collection('sessions').createIndex({ accessToken: 1 }, { unique: true });
       await this.db.collection('sessions').createIndex({ refreshToken: 1 }, { unique: true, sparse: true });
 
+      // ── Calls (Bug 4 fix) ─────────────────────────────────────────────────
+      // call.repository.js defines createIndexes() but it was never wired up.
+      // Adding them here so they're created at startup alongside all other indexes.
+      await this.db.collection('calls').createIndex({ callId: 1 }, { unique: true });
+      await this.db.collection('calls').createIndex({ callerId: 1, initiatedAt: -1 });
+      await this.db.collection('calls').createIndex({ calleeId: 1, initiatedAt: -1 });
+      await this.db.collection('calls').createIndex({ status: 1 });
+
       console.log('✅ Indexes created successfully');
     } catch (error) {
-      // Index already exists errors (code 85/86) are harmless on restart
       if (error.code === 85 || error.code === 86) {
         console.log('ℹ️  Indexes already exist — skipping');
       } else {
@@ -2951,7 +2923,7 @@ import { registerCallEvents } from '../modules/calls/call.signaling.js';
 class SocketServer {
   constructor() {
     this.io             = null;
-    this.connectedUsers = new Map();
+    this.connectedUsers = new Map(); // keyed by userId.toString() — always a string
     this.activeRooms    = new Map();
   }
 
@@ -2964,7 +2936,6 @@ class SocketServer {
       cors: { origin: '*', methods: ['GET', 'POST'] }
     });
 
-    // Authentication middleware
     this.io.use(async (socket, next) => {
       try {
         const token = socket.handshake.auth.token;
@@ -2987,7 +2958,12 @@ class SocketServer {
 
         const user = await authService.verifyToken(token);
 
-        socket.userId    = user.id || user.userId;
+        // FIX Bug 2: Always store userId as a string.
+        // authService.verifyToken returns user.id which is a MongoDB ObjectId.
+        // Map.has() uses SameValueZero equality — ObjectId !== "string", so
+        // callService.initiateCall (connectedUsers.has(callee._id.toString()))
+        // would always return false → every call fails "user is not online".
+        socket.userId    = (user.id || user.userId).toString();
         socket.username  = user.username;
         socket.sessionId = user.sessionId;
 
@@ -3018,10 +2994,10 @@ class SocketServer {
   handleConnection(socket) {
     console.log(`User connected: ${socket.username} (${socket.userId})`);
 
-    // Join user and session rooms so security alerts + call events reach this socket
     socket.join(`user:${socket.userId}`);
     socket.join(`session:${socket.sessionId}`);
 
+    // socket.userId is already a plain string (see auth middleware fix above)
     this.connectedUsers.set(socket.userId, {
       socketId: socket.id,
       username: socket.username,
@@ -3034,8 +3010,6 @@ class SocketServer {
     this.broadcastOnlineUsers();
 
     // ── WebRTC call signaling ─────────────────────────────────────────────────
-    // Registers: call:join, call:offer, call:answer, call:ice, call:hangup,
-    //            call:mute
     registerCallEvents(socket, this.io);
 
     // ── join-chat ─────────────────────────────────────────────────────────────
@@ -3046,13 +3020,12 @@ class SocketServer {
       try {
         const roomName = `${chatType}:${chatId}`;
 
-        // Leave all chat/room rooms — but KEEP user:, session:, and call: rooms
-        // so security alerts and active calls are not disrupted.
+        // Leave chat rooms but keep user:, session:, call: rooms intact
         Array.from(socket.rooms).forEach(room => {
-          if (room === socket.id)                  return; // own room
-          if (room.startsWith('user:'))            return; // security alerts
-          if (room.startsWith('session:'))         return; // security alerts
-          if (room.startsWith('call:'))            return; // active WebRTC call
+          if (room === socket.id)          return;
+          if (room.startsWith('user:'))    return;
+          if (room.startsWith('session:')) return;
+          if (room.startsWith('call:'))    return;
           socket.leave(room);
         });
 
@@ -3078,7 +3051,6 @@ class SocketServer {
           message: `You joined ${chatType} chat: ${chatId}`
         });
 
-        // Proactively tell the joining socket who else is already in the room.
         const usersInRoom = this.activeRooms.get(roomName) || new Set();
         const userList = Array.from(usersInRoom)
           .map(uid => ({
@@ -3124,13 +3096,6 @@ class SocketServer {
     });
 
     // ── send-message (personal / group) ──────────────────────────────────────
-    //
-    // For encrypted personal messages the client sends TWO bundles:
-    //   content     — encrypted with the RECIPIENT's public key
-    //   selfContent — encrypted with the SENDER's own public key (for history)
-    //
-    // Both are stored so history is readable by both parties without any
-    // server-side decryption.
 
     socket.on('send-message', async ({ chatId, chatType, content, selfContent, isEncrypted }) => {
       if (!await this.checkRateLimit(socket, 'send-message', 'socket_messages')) return;
@@ -3145,7 +3110,6 @@ class SocketServer {
         let savedMessage;
 
         if (isEncrypted && chatType === 'personal' && content && content.startsWith('{')) {
-          // ── Encrypted personal message ──────────────────────────────────
           console.log(`🔒 Storing encrypted message in ${chatType} chat: ${chatId}`);
 
           savedMessage = await messageRepository.createEncryptedMessage({
@@ -3159,7 +3123,6 @@ class SocketServer {
             isEncrypted: true
           });
 
-          // Deliver exclusively via user:<recipientId> to avoid duplicates.
           const myId        = socket.userId.toString();
           const userIds     = chatId.split('_');
           const recipientId = userIds.find(id => id !== myId);
@@ -3175,7 +3138,6 @@ class SocketServer {
             });
           }
 
-          // Delivery confirmation to sender (they already displayed locally)
           socket.emit('message-sent', {
             chatId,
             chatType,
@@ -3185,7 +3147,6 @@ class SocketServer {
           });
 
         } else {
-          // ── Plain text message ──────────────────────────────────────────
           savedMessage = await messageRepository.createMessage({
             content,
             senderId:   socket.userId,
@@ -4067,8 +4028,10 @@ class SessionCleanupJob {
   }
 }
 
-export default new SessionCleanupJob();import sessionService from '../modules/sessions/session.service.js';
+export default new SessionCleanupJob();// src/middleware/auth.middleware.js
+import sessionService from '../modules/sessions/session.service.js';
 import tokenUtils from '../utils/token.utils.js';
+import userRepository from '../modules/user/user.repository.js';
 
 export const requireAuth = async (req, res, next) => {
   try {
@@ -4083,27 +4046,38 @@ export const requireAuth = async (req, res, next) => {
 
     const sessionData = await sessionService.validateAccessToken(token);
 
-    req.user = { id: sessionData.userId };
+    // FIX Bug 5: look up username so req.user.username is always available.
+    // session.controller.js (forceLogoutSession) and auth.controller.js
+    // (terminateSession) both reference req.user.username, which was always
+    // undefined because the old code only set req.user = { id }.
+    const user = await userRepository.findById(sessionData.userId);
+
+    req.user = {
+      id:       sessionData.userId,
+      username: user?.username || null,
+    };
+
     req.session = {
-      sessionId: sessionData.session.sessionId,
+      sessionId:  sessionData.session.sessionId,
       deviceInfo: sessionData.session.deviceInfo,
       lastActive: sessionData.session.lastActive,
-      expiresAt: sessionData.session.expiresAt
+      expiresAt:  sessionData.session.expiresAt
     };
+
     next();
   } catch (error) {
-      if (error.message.includes('expires')) {
-        return res.status(401).json({
-          error: 'Token expired',
-          code: 'TOKEN_EXPIRED'
-        });
-      }
-
+    if (error.message.includes('expires')) {
       return res.status(401).json({
-        error: error.message,
-        code: 'INVALID_TOKEN'
+        error: 'Token expired',
+        code: 'TOKEN_EXPIRED'
       });
     }
+
+    return res.status(401).json({
+      error: error.message,
+      code: 'INVALID_TOKEN'
+    });
+  }
 };
 
 export const optionalAuth = async (req, res, next) => {
@@ -4112,11 +4086,12 @@ export const optionalAuth = async (req, res, next) => {
 
     if (token) {
       const sessionData = await sessionService.validateAccessToken(token);
-      req.user = { id: sessionData.userId };
+      const user        = await userRepository.findById(sessionData.userId);
+      req.user    = { id: sessionData.userId, username: user?.username || null };
       req.session = { sessionId: sessionData.session.sessionId };
     }
   } catch (error) {
-
+    // optional — swallow errors
   }
   next();
 };
@@ -4124,11 +4099,11 @@ export const optionalAuth = async (req, res, next) => {
 export const checkSessionExpiry = async (req, res, next) => {
   if (req.session && req.session.expiresAt) {
     const expiryTime = new Date(req.session.expiresAt).getTime();
-    const now = Date.now();
-    const timeLeft = expiryTime - now;
+    const now        = Date.now();
+    const timeLeft   = expiryTime - now;
 
     if (timeLeft < 5 * 60 * 1000 && timeLeft > 0) {
-      res.setHeader('X-Session-Expiring-In', Math.ceil(timeLeft/1000));
+      res.setHeader('X-Session-Expiring-In', Math.ceil(timeLeft / 1000));
     }
   }
   next();

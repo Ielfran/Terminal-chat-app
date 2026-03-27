@@ -1,4 +1,3 @@
-// src/app.js
 import express from 'express';
 import * as authController from './modules/auth/auth.controller.js';
 import * as sessionController from './modules/sessions/session.controller.js';
@@ -10,6 +9,7 @@ import userRepository from './modules/user/user.repository.js';
 import messageRepository from './modules/message/message.repository.js';
 import fileController from './modules/files/file.controller.js';
 import callController from './modules/calls/call.controller.js';
+import aiController from './modules/ai/ai.controller.js';
 import { fileURLToPath } from 'url';
 import path from 'path';
 
@@ -84,6 +84,11 @@ app.post('/calls/:callId/accept',     requireAuth, callController.acceptCall);
 app.post('/calls/:callId/reject',     requireAuth, callController.rejectCall);
 app.post('/calls/:callId/end',        requireAuth, callController.endCall);
 app.get('/calls/history',             requireAuth, callController.getCallHistory);
+
+// ── AI Routes ──────────────────────────────────────────────────────────────
+app.post('/ai/reset', requireAuth, aiController.resetConversation);
+app.get('/ai/stats/:chatId', requireAuth, aiController.getStats);
+app.get('/ai/status', requireAuth, aiController.getStatus);
 
 // ── Public key lookup ─────────────────────────────────────────────────────────
 app.get('/encryption/public-key/:userId', requireAuth, async (req, res) => {
