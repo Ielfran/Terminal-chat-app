@@ -6,6 +6,8 @@ import socketServer from './config/socket.js';
 import rateLimiter from './middleware/rate-limiter.js';
 import sessionCleanupJob from './jobs/sessionCleanup.job.js';
 import cookieParser from 'cookie-parser';
+import botSessionService from './services/bot-session.service.js';
+import 'dotenv/config';
 
 const PORT = process.env.PORT || 3000;
 let server;
@@ -34,6 +36,8 @@ async function startServer() {
         
         // Initialize WebSocket
         socketServer.initialize(server, rateLimiter);
+        await botSessionService.initialize();
+
         console.log('✅ WebSocket server initialized with rate limiting');
         
         // Start HTTP server

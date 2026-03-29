@@ -89,6 +89,12 @@ app.get('/calls/history',             requireAuth, callController.getCallHistory
 app.post('/ai/reset', requireAuth, aiController.resetConversation);
 app.get('/ai/stats/:chatId', requireAuth, aiController.getStats);
 app.get('/ai/status', requireAuth, aiController.getStatus);
+app.get('/ai/history/:chatId', requireAuth, aiController.getHistory);
+app.get('/ai/settings', requireAuth, aiController.getSettings);
+app.put('/ai/settings', requireAuth, aiController.updateSettings);
+app.get('/ai/models', requireAuth, aiController.getModels);
+app.get('/ai/stats', requireAuth, aiController.getStats);
+app.post('/ai/stream/:streamId/cancel', requireAuth, aiController.cancelStream)
 
 // ── Public key lookup ─────────────────────────────────────────────────────────
 app.get('/encryption/public-key/:userId', requireAuth, async (req, res) => {

@@ -2,6 +2,7 @@ import userRepository from '../modules/user/user.repository.js';
 import tokenUtils from '../utils/token.utils.js';
 import authConfig from '../config/auth.config.js';
 import jwt from 'jsonwebtoken';
+import socketServer from '../config/socket.js';
 
 class BotSessionService {
   constructor() {
@@ -9,13 +10,8 @@ class BotSessionService {
     this.botUser = null;
     this.botSessionId = null;
   }
-
-  /**
-   * Initialize bot session on server startup
-   */
-  async initialize() {
+    async initialize() {
     try {
-      // Find bot user
       const botUsername = process.env.AI_BOT_USERNAME || 'AI_Assistant';
       this.botUser = await userRepository.findByUsername(botUsername);
       
@@ -24,11 +20,9 @@ class BotSessionService {
         return false;
       }
       
-      // Generate session for bot
       const sessionId = tokenUtils.generateSessionId();
       const tokenVersion = 1;
       
-      // Generate tokens
       const accessToken = jwt.sign(
         {
           userId: this.botUser._id.toString(),
@@ -56,9 +50,22 @@ class BotSessionService {
       this.botToken = accessToken;
       this.botSessionId = sessionId;
       
-      console.log(`🤖 Bot session initialized for ${this.botUser.username}`);
-      console.log(`   Session ID: ${sessionId.substring(0, 16)}...`);
+      // ── ADD BOT TO ONLINE USERS ──────────────────────────────────────────
+      if (socketServer && socketServer.connectedUsers) {
+        // Use a special socketId (e.g., 'bot_socket') – it will never be used for real messages
+        socketServer.connectedUsers.set(this.botUser._id.toString(), {
+          socketId: 'bot_socket',
+          username: this.botUser.username,
+          joinedAt: new Date(),
+          ip: '127.0.0.1',
+          isBot: true
+        });
+        // Broadcast updated online users to all clients
+        socketServer.broadcastOnlineUsers();
+        console.log(`🤖 Bot "${this.botUser.username}" added to online users`);
+      }
       
+      console.log(`🤖 Bot session initialized for ${this.botUser.username}`);
       return true;
       
     } catch (error) {

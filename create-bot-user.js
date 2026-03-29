@@ -1,4 +1,4 @@
-import db from '../src/config/db.js';
+import db from './src/config/db.js';
 import bcrypt from 'bcryptjs';
 
 async function createBotUser() {
@@ -36,7 +36,6 @@ async function createBotUser() {
       createdAt: new Date(),
       updatedAt: new Date(),
       isActive: true,
-      // Bot doesn't need encryption keys initially
       publicKey: null,
       keyFingerprint: null
     };

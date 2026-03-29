@@ -4,13 +4,14 @@ import authService       from '../modules/auth/auth.service.js';
 import messageRepository from '../modules/message/message.repository.js';
 import rateLimiter       from '../middleware/rate-limiter.js';
 import { registerCallEvents } from '../modules/calls/call.signaling.js';
-import aiMessageHandler from '../modules/ai/ai.message.handler.js';
+import aiMessageHandler from '../modules/ai/ai.message.handler.js';   // ← only once
 import botSessionService from '../services/bot-session.service.js';
+import aiService from '../services/ai.service.js';
 
 class SocketServer {
   constructor() {
     this.io             = null;
-    this.connectedUsers = new Map(); // keyed by userId.toString() — always a string
+    this.connectedUsers = new Map();
     this.activeRooms    = new Map();
   }
 
@@ -32,24 +33,8 @@ class SocketServer {
         }
 
         console.log('🔑 WebSocket: Verifying token...');
-        console.log('Token prefix:', token.substring(0, 20) + '...');
-
-        try {
-          const base64Url = token.split('.')[1];
-          const base64    = base64Url.replace(/-/g, '+').replace(/_/g, '/');
-          const payload   = JSON.parse(atob(base64));
-          console.log('Token payload:', payload);
-        } catch (e) {
-          console.log('Could not decode token payload');
-        }
-
         const user = await authService.verifyToken(token);
 
-        // FIX Bug 2: Always store userId as a string.
-        // authService.verifyToken returns user.id which is a MongoDB ObjectId.
-        // Map.has() uses SameValueZero equality — ObjectId !== "string", so
-        // callService.initiateCall (connectedUsers.has(callee._id.toString()))
-        // would always return false → every call fails "user is not online".
         socket.userId    = (user.id || user.userId).toString();
         socket.username  = user.username;
         socket.sessionId = user.sessionId;
@@ -84,7 +69,6 @@ class SocketServer {
     socket.join(`user:${socket.userId}`);
     socket.join(`session:${socket.sessionId}`);
 
-    // socket.userId is already a plain string (see auth middleware fix above)
     this.connectedUsers.set(socket.userId, {
       socketId: socket.id,
       username: socket.username,
@@ -146,7 +130,29 @@ class SocketServer {
           }))
           .filter(u => u.username);
         socket.emit('chat-users', userList);
-
+        
+          if (chatType === 'personal') {
+    const botUser = botSessionService.getBotUser();
+    if (botUser) {
+      const userIds = chatId.split('_');
+      const otherUserId = userIds.find(id => id !== socket.userId);
+      if (otherUserId === botUser._id.toString()) {
+        // This is a chat with the bot – add the bot to the room's active set
+        if (!this.activeRooms.has(roomName)) {
+          this.activeRooms.set(roomName, new Set());
+        }
+        this.activeRooms.get(roomName).add(botUser._id.toString());
+        
+        // Notify the user that the bot is present
+        socket.emit('chat-users', [{
+          id: botUser._id.toString(),
+          username: botUser.username
+        }]);
+        
+        console.log(`🤖 Bot automatically joined room ${roomName}`);
+      }
+    }
+  }
       } catch (err) {
         socket.emit('error', { message: 'Failed to join chat: ' + err.message });
       }
@@ -252,6 +258,12 @@ class SocketServer {
             createdAt:    savedMessage.createdAt
           });
         }
+
+        // ── AI message handling ──────────────────────────────────────────────
+        // After saving the message, check if it's intended for the AI bot
+        const isAIMessage = await aiMessageHandler.handleMessage(socket, {
+          chatId, chatType, content, selfContent, isEncrypted
+        });
 
       } catch (err) {
         console.error('Failed to send message:', err);
@@ -470,41 +482,98 @@ class SocketServer {
       }
     });
 
-    // In the 'send-message' handler, after saving the message but before broadcasting
-  socket.on('send-message', async ({ chatId, chatType, content, selfContent, isEncrypted }) => {
-    // ... existing code ...
+    // ── AI specific events ────────────────────────────────────────────────────
 
-    // After saving the message, check if it's for the AI
-    const isAIMessage = await aiMessageHandler.handleMessage(socket, {
-      chatId, chatType, content, selfContent, isEncrypted
+    socket.on('ai:reset', async (data) => {
+      try {
+        const { chatId } = data;
+        const result = await aiMessageHandler.resetConversation(chatId, socket.userId);
+        socket.emit('ai:reset-confirm', result);
+      } catch (error) {
+        socket.emit('error', { message: error.message });
+      }
     });
 
-    // If it's an AI message, we still want to broadcast it normally
-    // But the AI handler will also send a response
+    socket.on('ai:stats', async (data) => {
+      try {
+        const { chatId } = data;
+        const stats = await aiMessageHandler.getConversationStats(chatId, socket.userId);
+        socket.emit('ai:stats', stats || { message: 'No active conversation' });
+      } catch (error) {
+        socket.emit('error', { message: error.message });
+      }
+    });
 
-    // ... rest of existing code ...
-  });
+    socket.on('ai:stream-request', async (data) => {
+      try {
+        const { chatId, message, streamId } = data;
 
-  // Add new AI-specific socket events
-  socket.on('ai:reset', async (data) => {
-    try {
-      const { chatId } = data;
-      const result = await aiMessageHandler.resetConversation(chatId, socket.userId);
-      socket.emit('ai:reset-confirm', result);
-    } catch (error) {
-      socket.emit('error', { message: error.message });
-    }
-  });
+        if (!aiService.isAvailable()) {
+          socket.emit('ai:stream-error', { streamId, error: 'AI service unavailable' });
+          return;
+        }
 
-  socket.on('ai:stats', async (data) => {
-    try {
-      const { chatId } = data;
-      const stats = await aiMessageHandler.getConversationStats(chatId);
-      socket.emit('ai:stats', stats || { message: 'No active conversation' });
-    } catch (error) {
-      socket.emit('error', { message: error.message });
-    }
-  });
+        const settings = await aiService.getUserSettings(socket.userId);
+
+        if (!settings.enabled) {
+          socket.emit('ai:stream-error', { streamId, error: 'AI features disabled' });
+          return;
+        }
+
+        await aiService.generateStreamingResponse(
+          chatId,
+          socket.userId,
+          message,
+          socket.username,
+          socket,
+          streamId
+        );
+      } catch (error) {
+        socket.emit('ai:stream-error', { streamId, error: error.message });
+      }
+    });
+
+    socket.on('ai:stream-cancel', (data) => {
+      const { streamId } = data;
+      aiService.cancelStream(streamId);
+      socket.emit('ai:stream-cancelled', { streamId });
+    });
+
+    socket.on('ai:stream-error', (data) => {
+      if (data.streamId === currentStreamId) {
+        console.log(`\n❌ AI error: ${data.error}`);
+        currentStreamId = null;
+        if (inChat) rl.prompt();
+      }
+    });
+
+    socket.on('ai:history', async (data) => {
+      try {
+        const { chatId, limit = 20 } = data;
+        const history = await aiMessageHandler.getConversationHistory(chatId, socket.userId, limit);
+        socket.emit('ai:history', { success: true, data: history });
+      } catch (error) {
+        socket.emit('error', { message: error.message });
+      }
+    });
+
+    socket.on('ai:get-settings', async () => {
+      try {
+        const settings = await aiMessageHandler.getSettings(socket.userId);
+        socket.emit('ai:settings', { success: true, data: settings });
+      } catch (error) {
+        socket.emit('error', { message: error.message });
+      }
+    });
+
+    socket.on('ai:update-settings', async (data) => {
+      try {
+        const result = await aiMessageHandler.updateSettings(socket.userId, data);
+        socket.emit('ai:settings-updated', { success: result });
+      } catch (error) {
+        socket.emit('error', { message: error.message });
+      }
+    });
 
     // ── Disconnect ────────────────────────────────────────────────────────────
 
