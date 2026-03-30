@@ -1399,9 +1399,35 @@ const connectWebSocket = (joinSpecific = false, chatId = null, chatType = null) 
   });
 
   // AI streaming
+  
+  socket.on('ai:stream-error', (data) => {
+    if (data.streamId === currentStreamId) {
+      console.log(`\n❌ AI error: ${data.error}`);
+      currentStreamId = null;
+      // Clear the typing indicator
+      if (inChat) rl.prompt();
+    }
+  });
+  
+  socket.on('ai:stream-error', (data) => {
+    // Always log the error (even if streamId doesn't match current)
+    console.log(`\n❌ AI error: ${data.error}`);
+    
+    // If this error belongs to the current stream, clean up
+    if (data.streamId === currentStreamId) {
+      currentStreamId = null;
+    }
+    
+    // Make sure the prompt is refreshed
+    if (inChat) {
+      rl.prompt();
+    }
+  });
+
   socket.on('ai:stream-chunk', (data) => {
     if (data.streamId === currentStreamId) process.stdout.write(data.chunk);
   });
+  
   socket.on('ai:stream-complete', (data) => {
     if (data.streamId === currentStreamId) {
       console.log('\n✅ Response complete');
