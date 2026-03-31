@@ -1,18 +1,15 @@
-// inspect-db.js
-import db from './src/config/db.js';
+import db from '../src/config/db.js';
 
 async function inspectDatabase() {
     try {
-        console.log('🔍 Inspecting database...');
+        console.log(' Inspecting database...');
         
         await db.connect();
         
         const usersCollection = db.db.collection('users');
-        
-        // Get all users with their full structure
         const allUsers = await usersCollection.find({}).toArray();
         
-        console.log(`\n📊 Total users: ${allUsers.length}`);
+        console.log(`\n Total users: ${allUsers.length}`);
         console.log('========================');
         
         allUsers.forEach((user, index) => {
@@ -23,16 +20,15 @@ async function inspectDatabase() {
             console.log('  ID:', user._id);
         });
         
-        // Check indexes
         const indexes = await usersCollection.indexes();
-        console.log('\n📊 Indexes:');
+        console.log('\n Indexes:');
         indexes.forEach(idx => {
             console.log(`  ${idx.name}:`, idx.key);
         });
         
         process.exit(0);
     } catch (err) {
-        console.error('❌ Error:', err);
+        console.error(' Error:', err);
         process.exit(1);
     }
 }

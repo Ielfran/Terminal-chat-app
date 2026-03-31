@@ -1,4 +1,3 @@
-// check-session-versions.js
 import db from './src/config/db.js';
 import { ObjectId } from 'mongodb';
 
@@ -12,7 +11,7 @@ async function checkTokenVersions() {
             .limit(5)
             .toArray();
         
-        console.log('\n📊 SESSION TOKEN VERSIONS');
+        console.log('\n SESSION TOKEN VERSIONS');
         console.log('━'.repeat(60));
         
         sessions.forEach(session => {

@@ -4,7 +4,7 @@ export const createRoom = async (req, res) => {
     try {
         const room = await roomRepository.createRoom({
             ...req.body,
-            createdBy: req.user.id  // You'd need auth middleware for this
+            createdBy: req.user.id
         });
         res.status(201).json(room);
     } catch (err) {

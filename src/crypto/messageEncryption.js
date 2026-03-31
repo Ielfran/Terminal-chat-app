@@ -1,4 +1,3 @@
-// src/crypto/messageEncryption.js
 import keyManager from './keyManager.js';
 import keyExchange from './keyExchange.js';
 

@@ -1,4 +1,3 @@
-// src/config/socket.js
 import { Server } from 'socket.io';
 import authService       from '../modules/auth/auth.service.js';
 import messageRepository from '../modules/message/message.repository.js';

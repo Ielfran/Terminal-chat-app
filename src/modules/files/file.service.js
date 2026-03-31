@@ -1,4 +1,3 @@
-// src/modules/files/file.service.js
 import fileRepository from './file.repository.js';
 import storageService from '../../services/storage.service.js';
 import fileUtils from '../../utils/file.utils.js';

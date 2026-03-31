@@ -1,4 +1,3 @@
-// src/modules/calls/call.repository.js
 import db from '../../config/db.js';
 import Call from './call.model.js';
 import { ObjectId } from 'mongodb';

@@ -14,91 +14,83 @@ let server;
 
 async function startServer() {
     try {
-        console.log('🚀 Starting server...');
+        console.log(' Starting server...');
         
-        // Add cookie parser
         app.use(cookieParser());
         
-        // Connect to database and wait for it to complete
-        console.log('📊 Attempting database connection...');
+        console.log(' Attempting database connection...');
         await db.connect();
         
-        // Verify connection
         if (!db.isConnected()) {
           throw new Error('Database connection verification failed');
         }
         
-        console.log('📊 Database connection verified');
-        console.log('📊 Connection status:', db.getStatus());
+        console.log(' Database connection verified');
+        console.log(' Connection status:', db.getStatus());
         
-        // Create HTTP server
         server = http.createServer(app);
         
-        // Initialize WebSocket
         socketServer.initialize(server, rateLimiter);
         await botSessionService.initialize();
 
-        console.log('✅ WebSocket server initialized with rate limiting');
+        console.log(' WebSocket server initialized with rate limiting');
         
-        // Start HTTP server
         server.listen(PORT, () => {
-            console.log(`✅ Server running on port ${PORT}`);
-            console.log(`📝 Environment: ${process.env.NODE_ENV || 'development'}`);
-            console.log(`🔗 Local: http://localhost:${PORT}`);
+            console.log(` Server running on port ${PORT}`);
+            console.log(` Environment: ${process.env.NODE_ENV || 'development'}`);
+            console.log(` Local: http://localhost:${PORT}`);
             console.log(`WebSocket: ws://localhost:${PORT}`);
             console.log(`Rate limiting: Enabled`);
             console.log(`Session management: Active (${process.env.MAX_CONCURRENT_SESSIONS || 5} concurrent sessions max)`);
-            console.log(`📊 Database status: Connected`);
+            console.log(` Database status: Connected`);
         });
 
-        // Start session cleanup job AFTER database is confirmed connected
-        console.log('🧹 Starting session cleanup job...');
+        console.log(' Starting session cleanup job...');
         sessionCleanupJob.start();
-        console.log('✅ Session cleanup job started');
+        console.log(' Session cleanup job started');
 
         server.on('error', (error) => {
-            console.error('❌ Server error:', error);
+            console.error(' Server error:', error);
         });
         
         if (process.env.AI_ENABLED === 'true') {
           const botInitialized = await botSessionService.initialize();
           if (botInitialized) {
-            console.log('🤖 AI Bot initialized and ready');
+            console.log(' AI Bot initialized and ready');
           } else {
-            console.log('⚠️ AI Bot initialization failed - run "npm run create-bot" first');
+            console.log(' AI Bot initialization failed - run "npm run create-bot" first');
           }
         }
     } catch (err) {
-        console.error('❌ Failed to start server:', err);
+        console.error(' Failed to start server:', err);
         process.exit(1);
     }
 }
 
 startServer();
 
-// Graceful shutdown
 process.on('SIGINT', async () => {
-    console.log('\n🛑 Shutting down gracefully...');
+    console.log('\n Shutting down gracefully...');
     try {
         sessionCleanupJob.stop();
         
         if (server) {
             server.close(() => {
-                console.log('✅ HTTP server closed');
+                console.log(' HTTP server closed');
             });
         }
         
         await db.close();
-        console.log('👋 Goodbye!');
+        console.log(' Goodbye!');
         process.exit(0);
     } catch (err) {
-        console.error('❌ Error during shutdown:', err);
+        console.error(' Error during shutdown:', err);
         process.exit(1);
     }
 });
 
 process.on('SIGTERM', async () => {
-    console.log('\n🛑 Received SIGTERM, shutting down...');
+    console.log('\n Received SIGTERM, shutting down...');
     try {
         sessionCleanupJob.stop();
         
@@ -109,19 +101,19 @@ process.on('SIGTERM', async () => {
         await db.close();
         process.exit(0);
     } catch (err) {
-        console.error('❌ Error during shutdown:', err);
+        console.error(' Error during shutdown:', err);
         process.exit(1);
     }
 });
 
 process.on('uncaughtException', (err) => {
-    console.error('❌ Uncaught Exception:', err);
+    console.error(' Uncaught Exception:', err);
     sessionCleanupJob.stop();
     process.exit(1);
 });
 
 process.on('unhandledRejection', (err) => {
-    console.error('❌ Unhandled Rejection:', err);
+    console.error(' Unhandled Rejection:', err);
     sessionCleanupJob.stop();
     process.exit(1);
 });

@@ -1,4 +1,3 @@
-// src/modules/calls/call.service.js
 import callRepository from './call.repository.js';
 import userRepository from '../user/user.repository.js';
 import socketServer   from '../../config/socket.js';

@@ -1,4 +1,3 @@
-// src/modules/calls/call.model.js
 class Call {
   static validate(data) {
     if (!data.callerId)       throw new Error('callerId is required');

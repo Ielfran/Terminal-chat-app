@@ -1,4 +1,3 @@
-// src/modules/auth/auth.service.js
 import userRepository from '../user/user.repository.js';
 import sessionService from '../sessions/session.service.js';
 import authConfig from '../../config/auth.config.js';

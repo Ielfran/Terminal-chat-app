@@ -1,8 +1,8 @@
 
 import socketServer from '../../config/socket.js';
 import sessionService from './session.service.js';
-import userRepository from '../user/user.repository.js'; // ADD THIS IMPORT
-import sessionRepository from './session.repository.js'; // ADD THIS IMPORT
+import userRepository from '../user/user.repository.js';
+import sessionRepository from './session.repository.js';
 
 export const getSessions = async (req, res) => {
   try {

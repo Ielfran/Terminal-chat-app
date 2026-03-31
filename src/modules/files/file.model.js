@@ -1,4 +1,3 @@
-// src/modules/files/file.model.js
 class File {
   static validate(fileData) {
     if (!fileData.fileName) {

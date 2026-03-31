@@ -1,4 +1,3 @@
-// src/crypto/keyExchange.js - Using only Node.js built-in crypto
 import crypto from 'crypto';
 
 class KeyExchange {

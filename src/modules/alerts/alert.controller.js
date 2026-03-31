@@ -1,4 +1,3 @@
-// src/modules/alerts/alert.controller.js
 import alertService from '../../services/alert.service.js';
 import sessionService from '../sessions/session.service.js';
 import sessionRepository from '../sessions/session.repository.js';

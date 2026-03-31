@@ -1,4 +1,3 @@
-// src/modules/files/file.controller.js
 import fileService from './file.service.js';
 import multer from 'multer';
 

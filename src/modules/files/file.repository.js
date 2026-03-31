@@ -1,4 +1,3 @@
-// src/modules/files/file.repository.js
 import db from '../../config/db.js';
 import File from './file.model.js';
 import { ObjectId } from 'mongodb';

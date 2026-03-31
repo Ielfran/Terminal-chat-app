@@ -1,4 +1,4 @@
-import db from '../../config/db.js'; // Make sure path is correct
+import db from '../../config/db.js';
 import { ObjectId } from 'mongodb';
 
 class SessionRepository

@@ -1,4 +1,3 @@
-// src/modules/calls/call.signaling.js
 //
 // Registers all WebRTC signaling events on a socket.
 // Called once per socket inside socket.js handleConnection().

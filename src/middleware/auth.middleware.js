@@ -1,4 +1,3 @@
-// src/middleware/auth.middleware.js
 import sessionService from '../modules/sessions/session.service.js';
 import tokenUtils from '../utils/token.utils.js';
 import userRepository from '../modules/user/user.repository.js';

@@ -1,3 +1,0 @@
-"Hello, this is a test message for file sharing!" 
-"Line 2: This is another line" 
-"Line 3: The quick brown fox jumps over the lazy dog" 

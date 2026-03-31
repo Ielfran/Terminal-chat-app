@@ -1,4 +1,3 @@
-// src/config/db.js
 import { MongoClient } from 'mongodb';
 
 class ChatDatabase

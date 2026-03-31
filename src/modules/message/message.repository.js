@@ -1,4 +1,3 @@
-// src/modules/message/message.repository.js
 import db from '../../config/db.js';
 import Message from './message.model.js';
 import { ObjectId } from 'mongodb';
